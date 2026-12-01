@@ -13,14 +13,22 @@ const section = (from, to) =>
       ?.split(to ? `## ${to}\n` : undefined)[0] ?? "",
   );
 
+const role = flat(
+  skill
+    .split("# Hand off work between threads\n")[1]
+    ?.split("## 1. Scope and classify the handoff\n")[0] ?? "",
+);
 const scope = section("1. Scope and classify the handoff", "2. Spawn the successor");
 const spawn = section("2. Spawn the successor", "3. Finish this thread's part");
+const finish = section("3. Finish this thread's part", "4. Run from the successor thread");
+const successor = section("4. Run from the successor thread");
 const description = flat(skill.split("---")[1] ?? "");
 assert.ok(description, "frontmatter description exists");
-const finish = skill.split("## 3. Finish this thread's part\n")[1];
+assert.ok(role, "role section exists");
 assert.ok(scope, "scope section exists");
 assert.ok(spawn, "spawn section exists");
 assert.ok(finish, "finish section exists");
+assert.ok(successor, "successor section exists");
 
 const takeoverMarker = "Takeover, where the successor owns the work this thread was chartered to do:";
 const delegation = flat(finish.split(takeoverMarker)[0]);
@@ -74,4 +82,34 @@ test("takeover remaining work covers the split and work the instruction never na
 test("remaining or unclear major work keeps the source open until ownership is resolved", () => {
   assert.match(takeover, /If any remain or their ownership is unclear, leave this thread open and ask the user/);
   assert.match(takeover, /Archive only when all major work has an owner and this thread has none/);
+});
+
+test("role selection separates running as the successor from spawning a successor", () => {
+  assert.match(role, /Predecessor thread.*follow sections 1 through 3/);
+  assert.match(role, /Successor thread.*Continue from @thread:<id>.*Follow section 4/);
+  assert.match(role, /do not spawn another thread and do not run `bb thread archive --self`/);
+  assert.match(role, /ask the user before spawning or archiving anything/);
+});
+
+test("successor mode inspects predecessor metadata, transcript, and thread storage", () => {
+  assert.match(successor, /bb thread show <predecessor-id> --json/);
+  assert.match(successor, /bb thread log <predecessor-id> --all/);
+  assert.match(successor, /dirname "\$BB_THREAD_STORAGE".*<predecessor-id>/);
+  assert.match(successor, /thread\.status.*thread\.archivedAt.*thread\.activeBackgroundAgentCount.*thread\.queuedMessageCount/);
+});
+
+test("successor mode transfers needed thread storage and safeguards separate workspaces", () => {
+  assert.match(successor, /when archiving the predecessor, move any working files.*into `\$BB_THREAD_STORAGE`/);
+  assert.match(successor, /update any hardcoded paths inside them that reference `<predecessor-id>`/);
+  assert.match(successor, /When leaving the predecessor open, copy what this thread needs into `\$BB_THREAD_STORAGE` and leave the predecessor's files untouched/);
+  assert.match(successor, /Shared environment.*leave the workspace, branch, uncommitted edits, and untracked files in place/);
+  assert.match(successor, /Separate environment.*bb git status <predecessor-env-id>/);
+  assert.match(successor, /Ask the user before deleting a worktree or branch that holds unmerged commits/);
+});
+
+test("successor mode archives the predecessor on clean takeover and leaves it open otherwise", () => {
+  assert.match(successor, /Delegation:.*leave `@thread:<predecessor-id>` open/);
+  assert.match(successor, /live activity \(`thread\.status` is `starting`, `active`, or `stopping`; `activeBackgroundAgentCount > 0`; or `queuedMessageCount > 0`\)/);
+  assert.match(successor, /If major work belongs to the predecessor, ownership of a major task is unclear, or the predecessor has live activity, leave `@thread:<predecessor-id>` open and ask the user/);
+  assert.match(successor, /bb thread archive <predecessor-id>/);
 });

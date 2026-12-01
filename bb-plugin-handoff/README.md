@@ -25,13 +25,22 @@ says what happens to the thread it leaves behind:
   user resolves who owns it.
 
 The successor is spawned as a top-level thread at the source thread's provider,
-model, and reasoning level, with a prompt that carries the instruction verbatim,
+model, and reasoning level, with a prompt that holds the instruction verbatim,
 the state of the work, and `@thread:<source>` for its transcript. Files the
 successor still reads stay in place.
 
-The server entry registers no routes, tools, or settings; the workflow runs
-through the `bb` CLI (`bb thread spawn`, `bb thread show`, `bb thread archive`)
-and `wf`.
+`/handoff` (or `$handoff`) also works when run inside a successor thread that
+continues from an existing thread, such as BB's "Handoff to new thread" prompt
+(`Continue from @thread:<id>`). In that role, the thread inspects the
+predecessor's state, transcript, and thread storage, moves needed files from the
+predecessor's thread storage into `$BB_THREAD_STORAGE` (updating hardcoded
+predecessor thread IDs), safeguards any separate workspace, and archives the
+predecessor with `bb thread archive <predecessor-id>` when a takeover leaves no
+major work or live activity there.
+
+The server entry registers no routes, tools, or settings. The workflow runs
+through the `bb` CLI (`bb thread spawn`, `bb thread show`, `bb thread log`,
+`bb thread archive`) and `wf`.
 
 ## Verify
 
