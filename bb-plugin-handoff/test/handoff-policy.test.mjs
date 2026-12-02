@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import matter from "gray-matter";
 
-const skill = await readFile(new URL("../skills/handoff/SKILL.md", import.meta.url), "utf8");
+const skillUrl = new URL("../skills/handoff/SKILL.md", import.meta.url);
+const skill = await readFile(skillUrl, "utf8");
+const skillDirName = path.basename(path.dirname(fileURLToPath(skillUrl)));
 
 /** Section text with wrapping collapsed, so assertions read as whole sentences. */
 const flat = (text) => text.replace(/\s+/g, " ").trim();
@@ -22,8 +27,6 @@ const scope = section("1. Scope and classify the handoff", "2. Spawn the success
 const spawn = section("2. Spawn the successor", "3. Finish this thread's part");
 const finish = section("3. Finish this thread's part", "4. Run from the successor thread");
 const successor = section("4. Run from the successor thread");
-const description = flat(skill.split("---")[1] ?? "");
-assert.ok(description, "frontmatter description exists");
 assert.ok(role, "role section exists");
 assert.ok(scope, "scope section exists");
 assert.ok(spawn, "spawn section exists");
@@ -35,6 +38,22 @@ const delegation = flat(finish.split(takeoverMarker)[0]);
 const takeover = flat(finish.split(takeoverMarker)[1] ?? "");
 assert.ok(takeover, "takeover section exists");
 
+test("frontmatter parses as valid YAML with required skill fields", () => {
+  assert.match(skill, /^---\r?\n/u, "frontmatter must start with a plain --- delimiter");
+  const { data } = matter(skill);
+  assert.equal(typeof data.name, "string", "frontmatter name must be a string");
+  assert.equal(data.name.trim(), skillDirName, "frontmatter name must match skill directory");
+  assert.match(
+    data.name.trim(),
+    /^(?!.*--)[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/u,
+    "frontmatter name must use lowercase letters, digits, and single hyphens",
+  );
+  assert.equal(typeof data.description, "string", "frontmatter description must be a string");
+  const description = data.description.trim();
+  assert.ok(description.length > 0, "frontmatter description must be non-empty");
+  assert.ok(description.length <= 1024, `frontmatter description exceeds 1024 chars (${description.length})`);
+});
+
 test("classification separates a primary-task takeover from tangential delegation", () => {
   assert.match(scope, /A takeover moves the work this thread was chartered to do/);
   assert.match(scope, /a delegation moves tangential work while this thread keeps its primary task/);
@@ -42,6 +61,7 @@ test("classification separates a primary-task takeover from tangential delegatio
 });
 
 test("the description triggers on the handoff tokens", () => {
+  const description = flat(String(matter(skill).data.description ?? ""));
   assert.match(description, /Use when a message contains `\$handoff` or `\/handoff`/);
   assert.match(description, /when asked to hand off/);
 });

@@ -8,7 +8,20 @@
 set -euo pipefail
 
 plugin_dir=$(cd "${1:?usage: bb-plugin-smoke <plugin-dir>}" && pwd)
-server_js=${BB_SMOKE_SERVER_JS:-/Applications/bb.app/Contents/Resources/app.asar.unpacked/node_modules/bb-app/server/dist/index.js}
+if [[ -n ${BB_SMOKE_SERVER_JS:-} ]]; then
+  server_js=$BB_SMOKE_SERVER_JS
+else
+  server_js=""
+  bb_bin=${BB_CLI:-$(command -v bb 2>/dev/null || true)}
+  if [[ -n $bb_bin ]]; then
+    bb_bin_dir=$(cd "$(dirname "$bb_bin")" && pwd -P)
+    candidate=$(cd "$bb_bin_dir/../.." 2>/dev/null && pwd -P)/server/dist/index.js
+    [[ -f $candidate ]] && server_js=$candidate
+  fi
+  if [[ -z $server_js ]]; then
+    server_js=/Applications/bb.app/Contents/Resources/app.asar.unpacked/node_modules/bb-app/server/dist/index.js
+  fi
+fi
 [[ -f $server_js ]] || { echo "bb server entry not found: $server_js" >&2; exit 1; }
 [[ -d $plugin_dir/dist ]] || { echo "build $plugin_dir first (no dist/)" >&2; exit 1; }
 
@@ -57,3 +70,59 @@ case $status in
   needs-configuration) echo "note: loaded, but needs settings this throwaway server lacks" >&2 ;;
   *) echo "plugin did not activate" >&2; tail -40 "$data_dir/server.log" >&2; exit 1 ;;
 esac
+
+# Validate YAML frontmatter for every shipped SKILL.md under skills/.
+if [[ -d $plugin_dir/skills ]]; then
+  expected_skills=()
+  while IFS= read -r skill_file; do
+    expected_skills+=("$skill_file")
+  done < <(find "$plugin_dir/skills" -mindepth 2 -maxdepth 2 -name SKILL.md | sort)
+  if (( ${#expected_skills[@]} > 0 )); then
+    ruby -EUTF-8 -ryaml -e '
+      pattern = /\A(?!.*--)[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\z/
+      errors = []
+      ARGV.each do |file|
+        content = File.read(file, encoding: "UTF-8")
+        unless content.start_with?("---\n", "---\r\n")
+          errors << "#{file}: frontmatter must start with a plain --- delimiter"
+          next
+        end
+        fm = content[/\A---\r?\n(.*?)\r?\n---(?:\r?\n|\z)/m, 1]
+        unless fm
+          errors << "#{file}: missing closing --- frontmatter delimiter"
+          next
+        end
+        begin
+          data = YAML.safe_load(fm)
+        rescue => e
+          errors << "#{file}: invalid YAML frontmatter: #{e.message}"
+          next
+        end
+        unless data.is_a?(Hash)
+          errors << "#{file}: frontmatter must parse to a YAML mapping"
+          next
+        end
+        dir_name = File.basename(File.dirname(file))
+        name = data["name"]
+        desc = data["description"]
+        if !name.is_a?(String) || name.strip.empty?
+          errors << "#{file}: name must be a non-empty string"
+        elsif name.strip != dir_name
+          errors << "#{file}: name #{name.strip.inspect} does not match directory #{dir_name.inspect}"
+        elsif !pattern.match?(name.strip)
+          errors << "#{file}: name #{name.strip.inspect} must use lowercase letters, digits, and single hyphens (max 64 chars)"
+        end
+        if !desc.is_a?(String) || desc.strip.empty?
+          errors << "#{file}: description must be a non-empty string"
+        elsif desc.strip.length > 1024
+          errors << "#{file}: description exceeds 1024 chars (#{desc.strip.length})"
+        end
+      end
+      unless errors.empty?
+        errors.each { |msg| warn msg }
+        exit 1
+      end
+      puts "skills frontmatter valid: #{ARGV.length}"
+    ' "${expected_skills[@]}"
+  fi
+fi

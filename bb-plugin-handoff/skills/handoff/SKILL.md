@@ -1,6 +1,6 @@
 ---
 name: handoff
-description:
+description: >-
   Hand work off between BB threads: from a predecessor thread, spawn a
   successor in its own Workforest worktree or in this thread's environment and
   keep or archive this thread; from a successor thread (such as `Continue from
