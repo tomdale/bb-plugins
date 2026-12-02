@@ -4,7 +4,7 @@ Give BB agents small tools to create background subagents, check their progress,
 
 ## Follow the work
 
-Open **Subagents** in a thread's side panel for a hierarchical Active and Inactive subagent list with live one-sentence status summaries and provider/model/thinking specs, each subagent opening its live, read-only transcript. The thread header carries a live Subagents button while runs work, and a sidebar glyph marks the original thread's row from anywhere in the sidebar. Completion sends a bounded result back to the calling agent, and finished worker runtimes are released promptly.
+The **Subagents** side panel groups active and inactive runs into trees and opens each run's live, read-only transcript. The thread context card lists recent runs, and a banner shows active counts on phones and in narrow panes. A Bot glyph marks the root thread in the sidebar while runs are working or queued. Completion sends a bounded result back to the calling agent and releases the worker runtime.
 
 ## Timeouts that wind down
 

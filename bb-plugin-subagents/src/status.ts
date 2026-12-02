@@ -52,6 +52,21 @@ export function queuePositions(
   return positions;
 }
 
+export function relativeAge(createdAt: number, now = Date.now()): string {
+  const seconds = Math.max(0, Math.floor((now - createdAt) / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
+}
+
+export function summaryForRun(run: Run): string {
+  if (run.statusSummary.trim()) return run.statusSummary;
+  return extractOneSentenceSummary(run.output || run.error || run.task, run.title);
+}
+
 export function runStatusLabel(run: Pick<Run, "status">): string {
   switch (run.status) {
     case "queued":
@@ -324,7 +339,6 @@ export function summarizeRuns(runs: readonly Pick<Run, "status">[]): RunSummary 
   return summary;
 }
 
-/** One short count line, omitting zeros, for the header action's label. */
 export function summaryLine(summary: RunSummary): string {
   const parts: string[] = [];
   if (summary.working > 0) parts.push(`${summary.working} running`);

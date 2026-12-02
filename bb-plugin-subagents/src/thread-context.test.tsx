@@ -1,0 +1,161 @@
+// @vitest-environment jsdom
+import { useState } from "react";
+import { fireEvent } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
+import type { Run } from "./contracts.ts";
+import { SubagentsPanel } from "./panel.tsx";
+import { makeRun } from "./run-fixture.ts";
+
+const app = await loadPluginApp(() => import("../app.tsx"));
+const [item] = app.threadContextItems;
+if (item?.card?.kind !== "section" || !item.banner) throw new Error("Expected a context card and banner");
+const Card = item.card.component;
+const { summary: Summary, details: Details, action: Action, useVisible } = item.banner;
+if (!Details || !Action || !useVisible) throw new Error("Expected banner details, action and visibility");
+
+const thread = { threadId: "origin", projectId: "project", environment: null };
+const openTab = { method: "openTab", options: { tab: { id: "subagents", context: { kind: "thread" }, availability: "action" } } };
+const cleanups: (() => void)[] = [];
+afterEach(() => {
+  for (const cleanup of cleanups.splice(0)) cleanup();
+});
+
+it("registers a related context section and banner, with no legacy header action or Info section", () => {
+  expect(item).toMatchObject({ id: "subagents", group: "1_related", order: 30, banner: { title: "Subagents" } });
+  expect(app.tabs).toMatchObject([{ id: "subagents", availability: "action", icon: "Bot" }]);
+  expect(app.threadActions).toEqual([]);
+  expect(app.threadInfoSections).toEqual([]);
+});
+
+it("hides the empty card, then lists working, queued and newest settled runs with a four-row limit", async () => {
+  let runs: Run[] = [];
+  const slot = renderSlot({ component: Card }, thread, { rpc: { list: () => ({ runs }) } });
+  cleanups.push(slot.lifecycle.unmount);
+  expect(slot.container.innerHTML).toBe("");
+
+  const now = Date.now();
+  runs = [
+    makeRun({ id: "stopped", title: "Stopped run", status: "killed", createdAt: now - 120_000 }),
+    makeRun({ id: "shallow", title: "Shallow run", status: "queued", createdAt: now - 100_000 }),
+    makeRun({ id: "deep", title: "Deep run", status: "queued", depth: 2 }),
+    makeRun({ id: "timed-out", title: "Timeout run", status: "timed-out", createdAt: now - 60_000 }),
+    makeRun({ id: "completed", title: "Completed run", status: "completed", createdAt: now - 125_000 }),
+    makeRun({ id: "wrapping", title: "Wrapping run", status: "winding-down", createdAt: now - 1 }),
+    makeRun({ id: "running", title: "Running run", createdAt: now - 125_000 }),
+    makeRun({ id: "starting", title: "Starting run", status: "starting", createdAt: now }),
+    makeRun({ id: "failed", title: "Failed run", status: "failed", createdAt: now - 180_000 }),
+  ];
+  await slot.behavior.emitRealtime("changed", { threadId: thread.threadId });
+  expect(await slot.findByText("3 running · 2 queued")).toBeTruthy();
+  expect(slot.getByRole("heading").textContent).toBe("Subagents9");
+  expect(slot.getByRole("list").getAttribute("data-limit")).toBe("4");
+  const rows = slot.getAllByTestId("bb-thread-context-card-row");
+  expect(rows.map(row => row.textContent)).toEqual([
+    "Starting runStarting", "Wrapping runWrapping up", "Running run2m", "Deep run#1", "Shallow run#2",
+    "Timeout runTimed out", "Stopped runStopped", "Completed run2m", "Failed runFailed",
+  ]);
+  expect(rows.slice(0, 3).every(row => row.querySelector('[data-thread-status-glyph="runtime"][data-size="compact"]'))).toBe(true);
+  expect(rows.slice(3).map(row => row.querySelector("span[data-icon]")?.getAttribute("data-icon"))).toEqual([
+    "Clock", "Clock", "CircleX", "Square", "Check", "CircleX",
+  ]);
+  expect(rows[0]?.getAttribute("title")).toBe("Starting run (Starting): Verified 12 of 14 mutating API routes.");
+
+  runs = runs.filter(run => run.status === "completed");
+  await slot.behavior.emitRealtime("changed", { threadId: thread.threadId });
+  expect(slot.queryByText(/running ·/)).toBeNull();
+  expect(slot.getAllByTestId("bb-thread-context-card-row")).toHaveLength(1);
+});
+
+it("opens the same parameterless tab for deep links and the list, and consumes each selection once", async () => {
+  const runs = [
+    makeRun({ id: "first", title: "First run", threadId: "worker-1" }),
+    makeRun({ id: "second", title: "Second run", threadId: "worker-2" }),
+  ];
+  function View({ panelOpen }: { panelOpen: boolean }) {
+    return <><Card {...thread} />{panelOpen && <SubagentsPanel {...thread} />}</>;
+  }
+  const list = vi.fn(() => ({ runs }));
+  const slot = renderSlot({ component: View }, { panelOpen: false }, {
+    rpc: { list },
+    experimental_panel: { openTab: () => true },
+  });
+  cleanups.push(slot.lifecycle.unmount);
+  const [first, second] = await slot.findAllByTestId("bb-thread-context-card-row");
+  fireEvent.click(first!);
+  slot.lifecycle.rerender(<View panelOpen />);
+  expect((await slot.findByTestId("bb-thread-chat")).getAttribute("data-thread-id")).toBe("worker-1");
+  expect(list).toHaveBeenCalledTimes(1);
+
+  fireEvent.click(slot.getByRole("button", { name: "← Subagents" }));
+  expect(slot.queryByTestId("bb-thread-chat")).toBeNull();
+  expect(slot.getByRole("group", { name: "Active subagents" })).toBeTruthy();
+  fireEvent.click(second!);
+  expect(slot.getByTestId("bb-thread-chat").getAttribute("data-thread-id")).toBe("worker-2");
+  fireEvent.click(slot.getByRole("button", { name: "Open Subagents" }));
+  expect(slot.queryByTestId("bb-thread-chat")).toBeNull();
+  expect(slot.getByRole("group", { name: "Active subagents" })).toBeTruthy();
+  expect(slot.inspection.experimental_panelCalls).toEqual([openTab, openTab, openTab]);
+});
+
+it("shows the banner only for active runs, wires disclosure refs, and opens an active run from details", async () => {
+  let runs: Run[] = [];
+  const running = makeRun({ id: "active", title: "Active run", threadId: "active-worker" });
+  const queued = makeRun({ id: "queued", title: "Queued run", status: "queued", threadId: null });
+  const done = makeRun({ id: "done", title: "Done run", status: "completed" });
+  const toggleRef = vi.fn();
+  const collapseRef = vi.fn();
+  const toggle = vi.fn();
+  function View() {
+    const visible = useVisible!(thread);
+    const [isExpanded, setExpanded] = useState(false);
+    const props = {
+      ...thread, segments: [], isExpanded, toggleRef, collapseRef,
+      onToggle: () => { toggle(); setExpanded(value => !value); },
+    };
+    const BannerAction = Action!;
+    const BannerDetails = Details!;
+    return <>
+      {visible && <><Summary {...props} /><BannerAction {...props} /><BannerDetails {...props} /></>}
+      <SubagentsPanel {...thread} />
+    </>;
+  }
+  const slot = renderSlot({ component: View }, {}, {
+    rpc: { list: () => ({ runs }) }, experimental_panel: { openTab: () => true },
+  });
+  cleanups.push(slot.lifecycle.unmount);
+  expect(toggleRef).not.toHaveBeenCalled();
+  async function setRuns(...next: Run[]) {
+    runs = next;
+    await slot.behavior.emitRealtime("changed", { threadId: thread.threadId });
+  }
+  await setRuns(done);
+  expect(toggleRef).not.toHaveBeenCalled();
+  await setRuns(done, queued);
+  expect(slot.getByRole("button", { name: "1 queued" })).toBeTruthy();
+  await setRuns(done, running);
+  expect(slot.getByRole("button", { name: "1 running" })).toBeTruthy();
+  await setRuns(done, queued, running);
+  const summary = slot.getByRole("button", { name: "1 running · 1 queued" });
+  expect(summary.querySelector('[data-icon="Bot"]')).toBeTruthy();
+  expect(toggleRef).toHaveBeenCalledWith(summary);
+  expect(summary.getAttribute("aria-expanded")).toBe("false");
+  expect(slot.queryByRole("list", { name: "Active subagents" })).toBeNull();
+  fireEvent.click(summary);
+  expect(summary.getAttribute("aria-expanded")).toBe("true");
+  const collapse = slot.getByRole("button", { name: "Collapse subagents" });
+  expect(collapseRef).toHaveBeenCalledWith(collapse);
+  expect(slot.getAllByTestId("bb-thread-context-card-row").map(row => row.textContent)).toEqual([
+    expect.stringContaining("Active run"), "Queued run#1",
+  ]);
+  fireEvent.click(slot.getAllByTestId("bb-thread-context-card-row")[0]!);
+  expect(slot.getByTestId("bb-thread-chat").getAttribute("data-thread-id")).toBe("active-worker");
+  fireEvent.click(slot.getByRole("button", { name: "Open Subagents" }));
+  expect(slot.queryByTestId("bb-thread-chat")).toBeNull();
+  expect(slot.inspection.experimental_panelCalls).toEqual([openTab, openTab]);
+  fireEvent.click(collapse);
+  expect(summary.getAttribute("aria-expanded")).toBe("false");
+  expect(toggle).toHaveBeenCalledTimes(2);
+  await setRuns(done);
+  expect(slot.queryByRole("button", { name: "1 running · 1 queued" })).toBeNull();
+});

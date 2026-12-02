@@ -1,7 +1,13 @@
-import { definePluginApp } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, experimental_THREAD_INFO_SECTION_GROUPS } from "@get-bb/plugin-sdk/app";
 import { SubagentsPanel } from "./src/panel.tsx";
-import { subagentsStatusAction } from "./src/header-actions.ts";
 import { rowStatusScript } from "./src/row-status.ts";
+import {
+  SubagentsBannerAction,
+  SubagentsBannerDetails,
+  SubagentsBannerSummary,
+  SubagentsCardSection,
+  useSubagentsBannerVisible,
+} from "./src/thread-context.tsx";
 
 export default definePluginApp(app => {
   // An action tab: it joins the thread panel's action list and opens a
@@ -11,10 +17,22 @@ export default definePluginApp(app => {
     availability: "action",
     id: "subagents",
     title: "Subagents",
-    icon: "GitFork",
+    icon: "Bot",
     layout: "flush",
     component: SubagentsPanel,
   });
-  app.slots.experimental_threadAction(subagentsStatusAction);
+  app.slots.experimental_threadContextItem?.({
+    id: "subagents",
+    title: "Subagents",
+    group: experimental_THREAD_INFO_SECTION_GROUPS.related,
+    order: 30,
+    card: { section: SubagentsCardSection },
+    banner: {
+      useVisible: useSubagentsBannerVisible,
+      summary: SubagentsBannerSummary,
+      action: SubagentsBannerAction,
+      details: SubagentsBannerDetails,
+    },
+  });
   app.contentScripts.register(rowStatusScript);
 });

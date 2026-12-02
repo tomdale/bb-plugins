@@ -4,55 +4,13 @@ import type { ComponentType } from "react";
 import { fireEvent } from "@testing-library/react";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import type { ExperimentalThreadTabProps, JsonValue } from "@get-bb/plugin-sdk/app";
-import type { Run } from "./contracts.ts";
+import { makeRun } from "./run-fixture.ts";
 
 /** The action-variant component of the registered tab, narrowed for renderSlot. */
 function tabComponent(app: Awaited<ReturnType<typeof loadPluginApp>>) {
   return app.tabs[0] as unknown as {
     component: ComponentType<ExperimentalThreadTabProps & { params: JsonValue | null }>;
   };
-}
-
-const baseRun: Run = {
-  id: "run",
-  ownerThreadId: "origin",
-  rootThreadId: "origin",
-  threadId: "worker",
-  title: "Audit CSRF middleware",
-  task: "Inspect POST/PUT/DELETE handlers under src/server.",
-  depth: 1,
-  providerId: "pi",
-  model: "claude-opus-4-6",
-  reasoningLevel: "high",
-  statusSummary: "Verified 12 of 14 mutating API routes.",
-  summaryUpdatedAt: 1,
-  createdAt: 1,
-  deadline: null,
-  timeoutMs: null,
-  graceDeadline: null,
-  notices: [],
-  resumeCount: 0,
-  status: "running",
-  control: "agent",
-  output: "",
-  error: null,
-  notifications: [],
-  cleanupPending: false,
-  queuedAt: null,
-  admittedAt: 1,
-  launch: null,
-  pendingResume: null,
-  awaitingDispatch: null,
-  spawnAttempts: 0,
-  sinceSeq: 0,
-  outputCheck: null,
-  outputWarning: null,
-  continuation: null,
-  restatementRequested: false,
-};
-
-function makeRun(overrides: Partial<Run> = {}): Run {
-  return { ...baseRun, createdAt: Date.now(), ...overrides };
 }
 
 const cleanups: (() => void)[] = [];

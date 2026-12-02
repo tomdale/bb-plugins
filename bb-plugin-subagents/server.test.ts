@@ -376,6 +376,21 @@ describe("background subagents", () => {
     ).rejects.toThrow("another thread");
   });
 
+  it("notifies the root and the direct owner of changes to a nested run", async () => {
+    const host = await setup({ maxDepth: 2 });
+    const parent = await host.create();
+    const signals = host.harness.inspection.realtimeSignals;
+    const before = signals.length;
+    const child = await host.create(parent.threadId, "Review error handling.");
+    expect(signals.slice(before).filter(signal => signal.channel === "changed")).toEqual(
+      expect.arrayContaining([
+        { channel: "changed", payload: { threadId: "origin" } },
+        { channel: "changed", payload: { threadId: parent.threadId } },
+      ]),
+    );
+    expect((await host.list(parent.threadId)).runs.map(run => run.id)).toEqual([child.id]);
+  });
+
   it("preserves partial output and stops before harvesting a killed run", async () => {
     const host = await setup();
     const run = await host.create();

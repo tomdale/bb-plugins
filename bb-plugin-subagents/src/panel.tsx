@@ -6,42 +6,28 @@ import {
   useBbNavigate,
   useSdk,
 } from "@get-bb/plugin-sdk/app";
-import type { ExperimentalThreadTabProps, JsonValue } from "@get-bb/plugin-sdk/app";
+import type { ExperimentalThreadTabProps } from "@get-bb/plugin-sdk/app";
 import { Button } from "../components/ui/button.js";
 import { ScrollArea } from "../components/ui/scroll-area.js";
 import { cn } from "../lib/utils.js";
 import { useRuns } from "./hooks.ts";
+import { consumeRunSelection, usePendingRunSelection } from "./run-selection.ts";
 import type { Run } from "./contracts.ts";
 import {
   buildRunTrees,
-  extractOneSentenceSummary,
   formatModelDisplayName,
   queuePositions,
   reasoningLevelLabel,
+  relativeAge,
   runIsActive,
   runStateNote,
   runStatusGlyph,
   runStatusLabel,
   splitModelLabelTag,
   stripModelBrandPrefix,
+  summaryForRun,
   type RunTreeNode,
 } from "./status.ts";
-
-/** A run's age relative to `now`, as "12s", "12m", "3h", or "2d". */
-function relativeAge(createdAt: number, now = Date.now()): string {
-  const seconds = Math.max(0, Math.floor((now - createdAt) / 1000));
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h`;
-  return `${Math.floor(hours / 24)}d`;
-}
-
-function summaryForRun(run: Run): string {
-  if (run.statusSummary.trim()) return run.statusSummary;
-  return extractOneSentenceSummary(run.output || run.error || run.task, run.title);
-}
 
 type ProviderDirectory = ReturnType<typeof useProviders>["providers"];
 type CatalogModelLabels = ReadonlyMap<string, string>;
@@ -216,11 +202,13 @@ function RunTree({
   );
 }
 
-export function SubagentsPanel({
-  threadId,
-  environment,
-}: ExperimentalThreadTabProps & { params: JsonValue | null }) {
+export function SubagentsPanel(props: ExperimentalThreadTabProps) {
+  return <SubagentsThreadPanel key={props.threadId} {...props} />;
+}
+
+function SubagentsThreadPanel({ threadId, environment }: ExperimentalThreadTabProps) {
   const { runs, error, report, rpc, refresh } = useRuns(threadId);
+  const pendingSelection = usePendingRunSelection(threadId);
   const { providers } = useProviders();
   const catalogLabels = useCatalogModelLabels(runs, environment?.id);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -232,10 +220,13 @@ export function SubagentsPanel({
   const navigate = useBbNavigate();
 
   useEffect(() => {
-    setSelectedId(null);
-    setLastSelectedId(null);
-    setPendingFocus(null);
-  }, [threadId]);
+    if (!pendingSelection) return;
+    const { runId } = pendingSelection;
+    setSelectedId(runId);
+    setLastSelectedId(runId);
+    setPendingFocus(runId === null ? null : "detail");
+    consumeRunSelection(pendingSelection);
+  }, [pendingSelection]);
 
   const { activeTrees, inactiveTrees, parentById, childrenById } = useMemo(
     () => buildRunTrees(runs),

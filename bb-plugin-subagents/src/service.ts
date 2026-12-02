@@ -146,8 +146,13 @@ export class Subagents {
       .run(run.id, JSON.stringify(run));
     this.track(run);
     if (options?.publish !== false) {
-      this.bb.realtime.publish("changed", { threadId: run.rootThreadId });
+      this.publishRunsChanged([run]);
     }
+  }
+
+  private publishRunsChanged(runs: readonly Pick<Run, "rootThreadId" | "ownerThreadId">[]) {
+    const threadIds = new Set(runs.flatMap(run => [run.rootThreadId, run.ownerThreadId]));
+    for (const threadId of threadIds) this.bb.realtime.publish("changed", { threadId });
   }
 
   async list(threadId: string) {
@@ -166,7 +171,7 @@ export class Subagents {
       : extractOneSentenceSummary(run.output || run.error || run.task, run.title);
     if (run.providerId && run.model && run.reasoningLevel) {
       if (updatedSummary === run.statusSummary) return run;
-      this.patchHydratedFields(run.id, run.rootThreadId, { statusSummary: updatedSummary });
+      this.patchHydratedFields(run, { statusSummary: updatedSummary });
       return { ...run, statusSummary: updatedSummary };
     }
     const candidates = [run.threadId, run.ownerThreadId, run.rootThreadId].filter(
@@ -205,7 +210,7 @@ export class Subagents {
     if (updatedSummary !== run.statusSummary) patch.statusSummary = updatedSummary;
 
     if (Object.keys(patch).length > 0) {
-      this.patchHydratedFields(run.id, run.rootThreadId, patch);
+      this.patchHydratedFields(run, patch);
     }
 
     return {
@@ -221,13 +226,13 @@ export class Subagents {
    * Patches only hydrated metadata fields in SQLite so an unlocked `list()`
    * hydration never overwrites concurrent status transitions.
    */
-  private patchHydratedFields(runId: string, rootThreadId: string, patch: Record<string, string | null>) {
+  private patchHydratedFields(run: Run, patch: Record<string, string | null>) {
     const entries = Object.entries(patch);
     if (entries.length === 0) return;
     const setters = entries.map(([key]) => `'$.${key}', ?`).join(", ");
     const values = entries.map(([, value]) => value);
-    this.db.prepare(`UPDATE runs SET data = json_set(data, ${setters}) WHERE id = ?`).run(...values, runId);
-    this.bb.realtime.publish("changed", { threadId: rootThreadId });
+    this.db.prepare(`UPDATE runs SET data = json_set(data, ${setters}) WHERE id = ?`).run(...values, run.id);
+    this.publishRunsChanged([run]);
   }
 
   /** Per root thread: active background subagent counts, for sidebar row glyphs. */
@@ -557,9 +562,7 @@ export class Subagents {
   private claim(rootThreadId: string, settings: SettingsValue): Run[] {
     if (this.disposed) return [];
     const claimed = this.db.transaction(() => this.claimInTx(rootThreadId, settings)).immediate();
-    if (claimed.length > 0) {
-      this.bb.realtime.publish("changed", { threadId: rootThreadId });
-    }
+    this.publishRunsChanged(claimed);
     return claimed;
   }
 
@@ -582,7 +585,7 @@ export class Subagents {
         return this.claimInTx(run.rootThreadId, settings);
       })
       .immediate();
-    this.bb.realtime.publish("changed", { threadId: run.rootThreadId });
+    this.publishRunsChanged([run, ...claimed]);
     return claimed;
   }
 
