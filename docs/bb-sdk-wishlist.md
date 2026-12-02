@@ -1198,3 +1198,85 @@ ProviderModelPickerValue, outputSchema?, maxTokens, signal })` returning text
   independent header slot (icon-only or pill button), render `choices` in a
   split-button menu with an optional custom action trigger, and control narrow
   header collapse without sharing Git's `Commit` split button
+
+## Info-tab part on `experimental_threadContextItem`
+
+- **Status:** not filed
+- **Tested on:** BB 0.50.1 / host SDK 0.6.217; Workstreams and Subagents pin SDK 0.6.216
+- **Use case:** register a thread-scoped section or row once so BB places it in
+  the desktop Thread Context Card, the narrow/phone composer banner, and the
+  thread Info tab
+- **Limit:** `ExperimentalThreadContextItemRegistration`
+  (`packages/plugin-sdk/src/app-contract.ts`) accepts `banner` and `card` parts
+  only. Plugins that need Info-tab parity register a second
+  `app.slots.experimental_threadInfoRow` or `experimental_threadInfoSection`
+  call with duplicate `id`, `group`, and `order` configuration (BB's own
+  `docs/api_to_audit.md` lists adding `info` as a stabilization item)
+- **Workaround:** Workstreams registers `workstreams-debug` in both
+  `experimental_threadContextItem` and `experimental_threadInfoSection`
+  (`src/app/index.tsx`), and Subagents omits an Info-tab section until `info`
+  ships
+- **Possible API:** add
+  `info?: { row: ComponentType<ExperimentalThreadInfoProps> } | { section: ComponentType<ExperimentalThreadInfoProps> }`
+  to `ExperimentalThreadContextItemRegistration`
+
+## Non-revealing (ambient) rows in the Thread Context Card
+
+- **Status:** not filed
+- **Tested on:** BB 0.50.1 / host SDK 0.6.217; Workstreams pins SDK 0.6.216
+- **Use case:** show a thread's Workstream row inside the Thread Context Card
+  whenever the card is open for Git changes, a pull request, child threads, or
+  subagents, without forcing the pinned card open on clean threads
+- **Limit:** `ThreadContextCardContent` in `PluginThreadContextCard.tsx` runs a
+  `MutationObserver` on `[data-thread-context-card-body]` and sets
+  `cardHasContent = true` when any row renders a DOM node, so `isCardShown`
+  evaluates to true (`state.cardRevealed || (pinned && state.cardHasContent)`)
+  on every placed thread. Because Workstreams assigns a workstream to almost
+  every thread, adding a Workstream card row forces the pinned card open on
+  `1072px–1383px` panes and shifts the `760px` transcript off-center to the
+  left
+- **Workaround:** Workstreams omits the Workstream row from the Thread Context
+  Card and renders **Workstream** and **Goal** in the thread **Info** tab
+  (`src/app/thread/ThreadInfoRows.tsx`)
+- **Possible API:** add `revealsCard?: boolean` (default `true`) on
+  `ExperimentalThreadContextItemCard` so ambient rows render when the card is
+  shown without setting `cardHasContent` on their own
+
+## Transient target on `availability: "action"` panel tabs
+
+- **Status:** not filed
+- **Tested on:** BB 0.50.1 / host SDK 0.6.217; Subagents pins SDK 0.6.216
+- **Use case:** clicking a run row in Subagents' Thread Context Card or banner
+  opens or focuses the thread's single closable `Subagents` side-panel tab and
+  navigates directly to that run's live transcript
+- **Limit:** `ExperimentalOpenTabOptions`
+  (`packages/plugin-sdk/src/app-contract.ts`) accepts transient `target` only
+  for `availability: "fixed"` tabs, which users cannot close. Action tabs
+  accept persisted `params`, and `createPluginPanelFixedPanelTab`
+  (`packages/client-core/src/panel/fixed-panel-tabs-state.ts`) hashes
+  `paramsJson` into the tab ID (`${pluginId}:${actionId}:${paramsJson ?? ""}`),
+  so passing `params: { runId }` spawns a separate persisted tab per run
+- **Workaround:** Subagents opens its parameterless `subagents` action tab and
+  hands `{ threadId, runId }` out-of-band through a module-level store
+  (`bb-plugin-subagents/src/run-selection.ts`) that `SubagentsPanel` consumes
+  once on render
+- **Possible API:** accept transient `target` on `availability: "action"` tabs
+  without altering the tab's persisted `params`-based ID, or add a
+  `singleton: true` / `instanceKey` option for action tabs
+
+## Folded-section summary on `experimental_InfoSection`
+
+- **Status:** not filed
+- **Tested on:** BB 0.50.1 / host SDK 0.6.217; Subagents pins SDK 0.6.216
+- **Use case:** when a user folds the `Subagents` section in the Thread Context
+  Card on a thread with 12 runs (2 running, 1 queued), show the active counts
+  beside the collapsed heading
+- **Limit:** `InfoSectionHeading`
+  (`apps/app/src/components/secondary-panel/info/info-list.tsx`) hides both
+  `accessory` and `trailing` while collapsed (`collapsed ? null : accessory`),
+  rendering `label` and `count` only
+- **Workaround:** Subagents passes `count={orderedRuns.length}` and
+  `accessory={summary || undefined}` (`bb-plugin-subagents/src/thread-context.tsx`),
+  so the active count appears while expanded and hides when folded
+- **Possible API:** add `collapsedSummary?: ReactNode` to
+  `ExperimentalInfoSectionProps`, rendered beside the heading while folded
