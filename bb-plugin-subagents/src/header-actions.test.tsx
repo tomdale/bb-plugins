@@ -31,6 +31,17 @@ const run: Run = {
   error: null,
   notifications: [],
   cleanupPending: false,
+  queuedAt: null,
+  admittedAt: 1,
+  launch: null,
+  pendingResume: null,
+  awaitingDispatch: null,
+  spawnAttempts: 0,
+  sinceSeq: 0,
+  outputCheck: null,
+  outputWarning: null,
+  continuation: null,
+  restatementRequested: false,
 };
 const thread = { id: "origin" } as PluginThreadActionTarget;
 const navigate = { toThread: () => {} } as unknown as BbNavigate;
@@ -63,5 +74,25 @@ describe("subagentsStatusAction", () => {
     expect(panelCalls).toEqual([
       { tab: { id: "subagents", context: { kind: "thread" }, availability: "action" }, params: { threadId: "origin" } },
     ]);
+  });
+  it("includes queued counts in the header label and stays visible when only queued runs exist", () => {
+    data.lists[thread.id] = {
+      runs: [
+        run,
+        { ...run, id: "q1", status: "queued", threadId: null },
+        { ...run, id: "q2", status: "queued", threadId: null },
+      ],
+    };
+    expect(subagentsStatusAction.item(input)).toMatchObject({
+      label: "Subagents · 1 running · 2 queued",
+      icon: "Bot",
+    });
+    data.lists[thread.id] = {
+      runs: [{ ...run, id: "q1", status: "queued", threadId: null }],
+    };
+    expect(subagentsStatusAction.item(input)).toMatchObject({
+      label: "Subagents · 1 queued",
+      icon: "Bot",
+    });
   });
 });

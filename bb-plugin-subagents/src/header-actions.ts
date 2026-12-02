@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { PluginThreadActionDataInput, PluginThreadActionRegistration } from "@get-bb/plugin-sdk/app";
 import type { rpcContract, Run } from "./contracts.ts";
-import { summarizeRuns } from "./status.ts";
+import { summarizeRuns, summaryLine } from "./status.ts";
 
 type ThreadRuns = { runs: Run[] };
 
@@ -49,9 +49,9 @@ export const subagentsStatusAction: PluginThreadActionRegistration<SubagentsHead
     const list = data?.lists[thread.id];
     if (!list) return null;
     const summary = summarizeRuns(list.runs);
-    if (summary.working === 0) return null;
+    if (summary.working + summary.queued === 0) return null;
     return {
-      label: `Subagents · ${summary.working} running`,
+      label: `Subagents · ${summaryLine({ working: summary.working, queued: summary.queued, failed: 0, settled: 0 })}`,
       icon: "Bot",
       run: () => {
         experimental_panel.openTab({

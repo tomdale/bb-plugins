@@ -9,6 +9,8 @@ export const createInput = z.object({
   timeout: z.number().int().min(0).max(86400).optional(),
 }).strict();
 
+export const settledStatusSchema = z.enum(["completed", "failed", "killed", "timed-out"]);
+
 export const runSchema = z.object({
   id: z.string(),
   ownerThreadId: z.string(),
@@ -23,6 +25,10 @@ export const runSchema = z.object({
   statusSummary: z.string().default(""),
   summaryUpdatedAt: z.number().default(0),
   createdAt: z.number(),
+  /** When the run last entered the queue; null if it never queued. Sets FIFO order within a depth. */
+  queuedAt: z.number().nullable().default(null),
+  /** When the run last left the queue and took a working slot. */
+  admittedAt: z.number().nullable().default(null),
   deadline: z.number().nullable(),
   /** The budget the deadline was computed from; null when unlimited. */
   timeoutMs: z.number().nullable().default(null),
@@ -31,12 +37,59 @@ export const runSchema = z.object({
   /** Heads-up notice times not yet sent to the worker. */
   notices: z.array(z.number()).default([]),
   resumeCount: z.number().default(0),
-  status: z.enum(["starting", "running", "winding-down", "completed", "failed", "killed", "timed-out"]),
+  status: z.enum(["queued", "starting", "running", "winding-down", "completed", "failed", "killed", "timed-out"]),
   control: z.enum(["agent", "user", "returned"]),
   output: z.string(),
   error: z.string().nullable(),
   notifications: z.array(z.string()),
   cleanupPending: z.boolean(),
+  /** Spawn parameters captured at create, so a queued run starts with the settings it was created under. */
+  launch: z
+    .object({
+      projectId: z.string(),
+      environmentId: z.string(),
+      permissionMode: z.string(),
+      serviceTier: z.string().nullable(),
+    })
+    .nullable()
+    .default(null),
+  /** Set while a resume is queued or being delivered; `previous` is the settled status to restore on cancel. */
+  pendingResume: z
+    .object({
+      previous: settledStatusSchema,
+      message: z.string().nullable(),
+    })
+    .nullable()
+    .default(null),
+  /** BB queue row holding this worker's latest message while BB has not dispatched it. */
+  awaitingDispatch: z.string().nullable().default(null),
+  spawnAttempts: z.number().default(0),
+  /** Event sequence the current dispatch (spawn or resume) started after; null reads only the latest turn. */
+  sinceSeq: z.number().nullable().default(0),
+  /** How the delivered output was chosen from the worker's turns. */
+  outputCheck: z
+    .object({
+      source: z.enum(["final", "recovered", "combined", "none", "final-only"]),
+      final: z.enum(["ok", "empty", "stub", "garbled"]),
+      originalLength: z.number(),
+      truncated: z.boolean(),
+    })
+    .nullable()
+    .default(null),
+  /** One-line caution delivered on the completion header, e.g. an empty or garbled final reply. */
+  outputWarning: z.string().nullable().default(null),
+  /** Set while an idle worker is expected to start another turn on its own. */
+  continuation: z
+    .object({
+      reason: z.enum(["environment-directory", "queued-message", "active"]),
+      turnId: z.string().nullable(),
+      detail: z.string().nullable(),
+      since: z.number(),
+    })
+    .nullable()
+    .default(null),
+  /** Whether the worker has already been asked once to restate a missing report in this dispatch. */
+  restatementRequested: z.boolean().default(false),
 });
 
 export type Run = z.infer<typeof runSchema>;

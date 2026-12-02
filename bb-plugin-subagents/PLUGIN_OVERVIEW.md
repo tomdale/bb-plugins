@@ -16,6 +16,6 @@ Select **Detach subagent** to convert a background worker into a normal interact
 
 ## Native BB execution
 
-This plugin uses hidden BB threads that reuse the original environment; workers consume normal agent runtime and concurrency resources. Configurable nesting, concurrency and timeout limits keep delegation bounded. Shared files require coordinated edits.
+This plugin uses hidden BB threads that reuse the original environment; workers consume normal agent runtime and concurrency resources. Excess runs above a thread's active cap queue automatically and start as slots open, with each run's timeout clock starting when its turn begins. Shared files require coordinated edits.
 
 Inspired by [pi-subagent-in-memory](https://github.com/ross-jill-ws/pi-subagent-in-memory).

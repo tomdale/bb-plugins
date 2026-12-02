@@ -38,6 +38,17 @@ const baseRun: Run = {
   error: null,
   notifications: [],
   cleanupPending: false,
+  queuedAt: null,
+  admittedAt: 1,
+  launch: null,
+  pendingResume: null,
+  awaitingDispatch: null,
+  spawnAttempts: 0,
+  sinceSeq: 0,
+  outputCheck: null,
+  outputWarning: null,
+  continuation: null,
+  restatementRequested: false,
 };
 
 function makeRun(overrides: Partial<Run> = {}): Run {
@@ -220,4 +231,60 @@ it("disables Detach subagent while a run is still starting and shows error alert
   fireEvent.click(slot.getByRole("button", { name: "← Subagents" }));
   fireEvent.click(await slot.findByRole("button", { name: /Run legacy cookie suite/ }));
   expect((await slot.findByRole("alert")).textContent).toBe("Subagent timeout exceeded (600s).");
+});
+
+it("groups queued runs under Active with queue positions and shows queued detail copy", async () => {
+  const app = await loadPluginApp(() => import("../app.tsx"));
+  const slot = renderSlot(
+    tabComponent(app),
+    { threadId: "origin", environment: null, params: null },
+    {
+      rpc: {
+        list: () => ({
+          runs: [
+            makeRun({
+              id: "queued-1",
+              title: "Review middleware",
+              threadId: null,
+              status: "queued",
+              queuedAt: 100,
+              createdAt: 100,
+            }),
+            makeRun({
+              id: "queued-2",
+              title: "Review auth tests",
+              threadId: null,
+              status: "queued",
+              queuedAt: 200,
+              createdAt: 200,
+            }),
+            makeRun({
+              id: "queued-resume",
+              title: "Continue schema audit",
+              threadId: "existing-thread",
+              status: "queued",
+              queuedAt: 300,
+              createdAt: 300,
+              pendingResume: { previous: "timed-out", message: "Finish up" },
+            }),
+          ],
+        }),
+      },
+    },
+  );
+  cleanups.push(() => slot.lifecycle.unmount());
+
+  const activeGroup = await slot.findByRole("group", { name: "Active subagents" });
+  expect(activeGroup.textContent).toContain("Queued #1");
+  expect(activeGroup.textContent).toContain("Queued #2");
+
+  fireEvent.click(await slot.findByRole("button", { name: /Review middleware/ }));
+  expect((await slot.findByRole("button", { name: "Detach subagent" })).hasAttribute("disabled")).toBe(true);
+  expect(slot.getByRole("status").textContent).toContain("Queued. It starts when a running subagent");
+
+  fireEvent.click(slot.getByRole("button", { name: "← Subagents" }));
+  fireEvent.click(await slot.findByRole("button", { name: /Continue schema audit/ }));
+  expect((await slot.findByRole("button", { name: "Detach subagent" })).hasAttribute("disabled")).toBe(false);
+  expect(slot.getByText(/Queued to resume/)).toBeTruthy();
+  expect((await slot.findByTestId("bb-thread-chat")).getAttribute("data-thread-id")).toBe("existing-thread");
 });

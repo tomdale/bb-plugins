@@ -7,6 +7,7 @@ import {
 } from "@get-bb/plugin-sdk/testing";
 import plugin from "./server.ts";
 import type { Run } from "./src/contracts.ts";
+import type { SubagentsOptions } from "./src/service.ts";
 import type { StatusSummarizer } from "./src/summarizer.ts";
 
 const hosts: ReturnType<typeof createFakePluginHost>[] = [];
@@ -27,7 +28,20 @@ function catalogModel(model: string, efforts: string[]) {
   };
 }
 
-async function setup(settings: Record<string, number> = {}, summarizer?: StatusSummarizer) {
+interface FakeEventRow {
+  id: string;
+  scope: { kind: "thread" } | { kind: "turn"; turnId: string };
+  threadId: string;
+  seq: number;
+  createdAt: number;
+  type: string;
+  data: Record<string, unknown>;
+}
+
+async function setup(
+  settings: Record<string, number> = {},
+  options?: StatusSummarizer | SubagentsOptions,
+) {
   const threads = new Map([
     [
       "origin",
@@ -40,8 +54,12 @@ async function setup(settings: Record<string, number> = {}, summarizer?: StatusS
       }),
     ],
   ]);
+  const eventLog = new Map<string, FakeEventRow[]>();
+  const queuedMessages = new Map<string, Record<string, unknown>[]>();
+  const seqByThread = new Map<string, number>();
   let next = 0;
   let latestOutput = "Findings";
+  const outputByThread = new Map<string, string>();
   const host = createFakePluginHost({
     pluginId: "subagents",
     settings,
@@ -81,7 +99,40 @@ async function setup(settings: Record<string, number> = {}, summarizer?: StatusS
           threads.set(thread.id, thread);
           return thread;
         },
-        output: async () => ({ output: latestOutput }),
+        output: async ({ threadId }) => ({ output: outputByThread.get(threadId) ?? latestOutput }),
+        events: {
+          list: async args => {
+            let rows = [...(eventLog.get(args.threadId) ?? [])];
+            if (args.types && args.types.length > 0) {
+              const allowed = new Set<string>(args.types);
+              rows = rows.filter(row => allowed.has(row.type));
+            }
+            if (args.afterSeq !== undefined) {
+              const after = Number(args.afterSeq);
+              rows = rows.filter(row => row.seq > after);
+            }
+            if (args.beforeSeq !== undefined) {
+              const before = Number(args.beforeSeq);
+              rows = rows.filter(row => row.seq < before);
+            }
+            if (args.order === "desc") {
+              rows.sort((a, b) => b.seq - a.seq);
+            } else {
+              rows.sort((a, b) => a.seq - b.seq);
+            }
+            const limit = args.limit ? Number(args.limit) : rows.length;
+            return rows.slice(0, limit) as never;
+          },
+        },
+        queuedMessages: {
+          list: async ({ threadId }) => (queuedMessages.get(threadId) ?? []) as never,
+        },
+        queue: {
+          list: async (args?: { threadId?: string }) => {
+            if (args?.threadId) return (queuedMessages.get(args.threadId) ?? []) as never;
+            return [...queuedMessages.values()].flat() as never;
+          },
+        },
         archive: async ({ threadId }) => {
           threads.get(threadId)!.archivedAt = 1;
           return { archived: 1 };
@@ -97,30 +148,61 @@ async function setup(settings: Record<string, number> = {}, summarizer?: StatusS
           if (parentThreadId !== undefined) thread.parentThreadId = parentThreadId;
           return thread;
         },
-        send: async () => ({}) as never,
+        send: async () => ({ delivery: "sent", ok: true }) as never,
       },
     },
   });
   hosts.push(host);
-  await plugin(host.bb, summarizer);
-  async function create(threadId = "origin", task = "Review code.", options: Record<string, unknown> = {}) {
+  await plugin(host.bb, options);
+  async function create(threadId = "origin", task = "Review code.", createOptions: Record<string, unknown> = {}) {
     const result = await host.harness.behavior.callAgentTool(
       "subagent_create",
-      { task, ...options },
+      { task, ...createOptions },
       { threadId, projectId: "project" },
     );
-    return JSON.parse(result as string) as { id: string; threadId: string };
+    return JSON.parse(result as string) as {
+      id: string;
+      threadId: string;
+      status: Run["status"];
+      queuePosition?: number;
+    };
   }
   async function list(threadId = "origin") {
     return host.harness.behavior.callRpc("list", { threadId }) as Promise<{ runs: Run[] }>;
   }
+  function pushEvent(
+    threadId: string,
+    turnId: string | null,
+    type: string,
+    data: Record<string, unknown>,
+  ): FakeEventRow {
+    const seq = (seqByThread.get(threadId) ?? 0) + 1;
+    seqByThread.set(threadId, seq);
+    const row: FakeEventRow = {
+      id: `evt-${threadId}-${seq}`,
+      scope: turnId ? { kind: "turn", turnId } : { kind: "thread" },
+      threadId,
+      seq,
+      createdAt: Date.now(),
+      type,
+      data,
+    };
+    const listForThread = eventLog.get(threadId) ?? [];
+    listForThread.push(row);
+    eventLog.set(threadId, listForThread);
+    return row;
+  }
   return {
     ...host,
     threads,
+    eventLog,
+    queuedMessages,
+    pushEvent,
     create,
     list,
-    setOutput(value: string) {
-      latestOutput = value;
+    setOutput(value: string, threadId?: string) {
+      if (threadId) outputByThread.set(threadId, value);
+      else latestOutput = value;
     },
   };
 }
@@ -234,13 +316,14 @@ describe("background subagents", () => {
   it("settles once, sends output, archives and releases the runtime", async () => {
     const host = await setup();
     const run = await host.create();
+    host.threads.get(run.threadId!)!.status = "idle";
     await host.harness.behavior.emitThreadEvent("thread.idle", {
-      thread: host.threads.get(run.threadId)!,
+      thread: host.threads.get(run.threadId!)!,
       lastAssistantText: "All 14 routes verified.",
     });
     await new Promise(resolve => setTimeout(resolve, 10));
     await host.harness.behavior.emitThreadEvent("thread.idle", {
-      thread: host.threads.get(run.threadId)!,
+      thread: host.threads.get(run.threadId!)!,
       lastAssistantText: "All 14 routes verified.",
     });
     await new Promise(resolve => setTimeout(resolve, 10));
@@ -277,14 +360,16 @@ describe("background subagents", () => {
     ).rejects.toThrow("detached");
   });
 
-  it("enforces depth, ownership and capacity without relying on metadata", async () => {
+  it("enforces depth, ownership and queues above capacity without relying on metadata", async () => {
     const host = await setup({ maxDepth: 1, maxConcurrent: 2 });
     const a = await host.create();
     const b = await host.create();
-    await expect(host.create()).rejects.toThrow("concurrent");
-    await expect(host.create(a.threadId)).rejects.toThrow("depth");
+    const c = await host.create();
+    expect(c).toMatchObject({ status: "queued", threadId: null, queuePosition: 1 });
+    expect(host.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(2);
+    await expect(host.create(a.threadId!)).rejects.toThrow("depth");
     await expect(
-      host.harness.behavior.callAgentTool("subagent_kill", { id: b.id }, { threadId: a.threadId }),
+      host.harness.behavior.callAgentTool("subagent_kill", { id: b.id }, { threadId: a.threadId! }),
     ).rejects.toThrow("another thread");
     await expect(
       host.harness.behavior.callAgentTool("subagent_status", { id: a.id }, { threadId: "stranger" }),
@@ -568,14 +653,38 @@ describe("background subagents", () => {
       await expect(resume(host, { id: stopped.id })).rejects.toThrow(/detached/);
     });
 
-    it("respects the concurrency limit and a deleted worker", async () => {
+    it("queues resume at capacity and rejects a deleted worker", async () => {
       const host = await setup({ maxConcurrent: 1 });
       const run = await timedOut(host);
-      await host.create();
-      await expect(resume(host, { id: run.id })).rejects.toThrow(/Maximum concurrent/);
+      const blocker = await host.create();
+      const queuedResume = JSON.parse((await resume(host, { id: run.id })) as string);
+      expect(queuedResume).toMatchObject({
+        id: run.id,
+        status: "queued",
+        threadId: run.threadId,
+        deadline: null,
+        queuePosition: 1,
+      });
+      expect(host.harness.inspection.sdk.callsTo("threads.unarchive")).toHaveLength(0);
+      const sendsBefore = sentTo(host, run.threadId!).length;
+
+      host.threads.get(blocker.threadId!)!.status = "idle";
+      await host.harness.behavior.emitThreadEvent("thread.idle", {
+        thread: host.threads.get(blocker.threadId!)!,
+        lastAssistantText: "Blocker done.",
+      });
+      await new Promise(resolve => setTimeout(resolve, 25));
+
+      expect(host.harness.inspection.sdk.callsTo("threads.unarchive")).toHaveLength(1);
+      expect(sentTo(host, run.threadId!).length).toBe(sendsBefore + 1);
+      expect((await host.list()).runs.find(r => r.id === run.id)).toMatchObject({
+        status: "running",
+        resumeCount: 1,
+      });
+
       const other = await setup();
       const gone = await timedOut(other);
-      other.threads.get(gone.threadId)!.deletedAt = 1;
+      other.threads.get(gone.threadId!)!.deletedAt = 1;
       await expect(resume(other, { id: gone.id })).rejects.toThrow(/deleted/);
     });
 
@@ -608,19 +717,25 @@ describe("background subagents", () => {
     expect(host.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
   });
 
-  it("offers minimal schema-defined tools without injected instructions", async () => {
+  it("offers minimal schema-defined tools without origin instructions and adds final-message reminder to workers", async () => {
     const host = await setup();
-    const configuration = await host.harness.behavior.resolveAgentConfiguration(
+    const originConfig = await host.harness.behavior.resolveAgentConfiguration(
       makePluginAgentConfigurationContext({ thread: { id: "origin" } }),
     );
-    expect(configuration.tools.map(tool => tool.name)).toEqual([
+    expect(originConfig.tools.map(tool => tool.name)).toEqual([
       "subagent_create",
       "subagent_status",
       "subagent_kill",
       "subagent_resume",
     ]);
-    expect(configuration.skills).toEqual([]);
-    expect(configuration.instructions).toBeFalsy();
+    expect(originConfig.skills).toEqual([]);
+    expect(originConfig.instructions).toBeFalsy();
+
+    const worker = await host.create();
+    const workerConfig = await host.harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({ thread: { id: worker.threadId } }),
+    );
+    expect(workerConfig.instructions).toContain("Make your complete report your last message");
   });
 
   it("serves active roots for sidebar row glyphs over the plugin http route", async () => {
@@ -651,5 +766,567 @@ describe("background subagents", () => {
     });
     expect(scan.violations).toEqual([]);
     expect(scan.privateDependencies).toEqual([]);
+  });
+
+  describe("queued concurrency", () => {
+    it("atomically queues concurrent creates even when model catalog lookup awaits", async () => {
+      const host = await setup({ maxConcurrent: 2 });
+      host.harness.inspection.sdk.stub("providers.models", async () => {
+        await new Promise(resolve => setTimeout(resolve, 15));
+        return {
+          modelLoadError: null,
+          models: [catalogModel("claude-opus-4-6", ["low", "medium", "high", "xhigh"])],
+          selectedOnlyModels: [],
+        } as never;
+      });
+      const results = await Promise.all(
+        Array.from({ length: 6 }, (_, i) => host.create("origin", `Task ${i}`, { reasoningLevel: "high" })),
+      );
+      expect(results.filter(r => r.status === "running")).toHaveLength(2);
+      expect(results.filter(r => r.status === "queued")).toHaveLength(4);
+      expect(host.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(2);
+    });
+
+    it("drains oldest queued run when a slot frees and starts its timeout clock at admission", async () => {
+      const host = await setup({ maxConcurrent: 1 });
+      const first = await host.create("origin", "First task", { timeout: 600 });
+      const second = await host.create("origin", "Second task", { timeout: 600 });
+      const third = await host.create("origin", "Third task", { timeout: 600 });
+      expect(second).toMatchObject({ status: "queued", threadId: null, queuePosition: 1 });
+      expect(third).toMatchObject({ status: "queued", threadId: null, queuePosition: 2 });
+
+      const storedSecondBefore = (await host.list()).runs.find(r => r.id === second.id)!;
+      expect(storedSecondBefore.deadline).toBeNull();
+      expect(storedSecondBefore.timeoutMs).toBe(600_000);
+
+      const beforeDrain = Date.now();
+      host.threads.get(first.threadId)!.status = "idle";
+      await host.harness.behavior.emitThreadEvent("thread.idle", {
+        thread: host.threads.get(first.threadId)!,
+        lastAssistantText: "First done.",
+      });
+      await new Promise(resolve => setTimeout(resolve, 30));
+
+      const runs = (await host.list()).runs;
+      const storedSecond = runs.find(r => r.id === second.id)!;
+      const storedThird = runs.find(r => r.id === third.id)!;
+      expect(storedSecond.status).toBe("running");
+      expect(storedSecond.threadId).toBe("child-2");
+      expect(storedSecond.deadline).toBeGreaterThanOrEqual(beforeDrain + 600_000 - 100);
+      expect(storedThird.status).toBe("queued");
+    });
+
+    it("kills queued new runs cleanly, restores queued resumes on kill, and resumes runs killed while queued", async () => {
+      const host = await setup({ maxConcurrent: 1 });
+      const running = await host.create("origin", "Blocker");
+      const q1 = await host.create("origin", "Queued 1");
+      const q2 = await host.create("origin", "Queued 2");
+
+      const killed = JSON.parse(
+        (await host.harness.behavior.callAgentTool(
+          "subagent_kill",
+          { id: q1.id, reason: "No longer needed" },
+          { threadId: "origin" },
+        )) as string,
+      );
+      expect(killed).toMatchObject({ status: "killed", threadId: null, error: "No longer needed" });
+      expect(host.harness.inspection.sdk.callsTo("threads.stop")).toHaveLength(0);
+
+      // Re-queuing a run killed before it started works via subagent_resume
+      const requeued = JSON.parse(
+        (await host.harness.behavior.callAgentTool(
+          "subagent_resume",
+          { id: q1.id, message: "Focus on auth." },
+          { threadId: "origin" },
+        )) as string,
+      );
+      expect(requeued).toMatchObject({ id: q1.id, status: "queued", threadId: null });
+
+      // Kill blocker to settle it, then create another blocker and queue a resume of it, then cancel that queued resume
+      await host.harness.behavior.callAgentTool("subagent_kill", { id: q2.id }, { threadId: "origin" });
+      await host.harness.behavior.callAgentTool("subagent_kill", { id: q1.id }, { threadId: "origin" });
+      await host.harness.behavior.callAgentTool("subagent_kill", { id: running.id }, { threadId: "origin" });
+      setRun(host, running.id, { status: "timed-out", output: "Partial report" });
+      await host.create("origin", "Second blocker");
+      const qResume = JSON.parse(
+        (await host.harness.behavior.callAgentTool("subagent_resume", { id: running.id }, { threadId: "origin" })) as string,
+      );
+      expect(qResume).toMatchObject({ status: "queued" });
+
+      const cancelledResume = JSON.parse(
+        (await host.harness.behavior.callAgentTool("subagent_kill", { id: running.id }, { threadId: "origin" })) as string,
+      );
+      expect(cancelledResume).toMatchObject({ status: "timed-out", output: "Partial report" });
+    });
+
+    it("drains when maxConcurrent is raised and after plugin reload", async () => {
+      const host = await setup({ maxConcurrent: 1 });
+      const first = await host.create("origin", "Run 1");
+      const second = await host.create("origin", "Run 2");
+      expect(second.status).toBe("queued");
+
+      host.harness.behavior.setSettings({ maxConcurrent: 2 });
+      await new Promise(resolve => setTimeout(resolve, 25));
+      expect((await host.list()).runs.find(r => r.id === second.id)!.status).toBe("running");
+
+      const third = await host.create("origin", "Run 3");
+      expect(third.status).toBe("queued");
+
+      const reloaded = await host.harness.lifecycle.reload(plugin);
+      host.threads.get(first.threadId)!.status = "idle";
+      const rec = reloaded.harness.behavior.runService("reconcile");
+      await new Promise(resolve => setTimeout(resolve, 30));
+      rec.controller.abort();
+      await rec.done;
+      const runsAfter = ((await reloaded.harness.behavior.callRpc("list", { threadId: "origin" })) as { runs: Run[] }).runs;
+      expect(runsAfter.find(r => r.id === third.id)!.status).toBe("running");
+      await reloaded.harness.lifecycle.dispose();
+    });
+
+    it("re-queues orphaned starting runs up to 3 attempts then fails", async () => {
+      const host = await setup({ maxConcurrent: 1 });
+      const run = await host.create("origin", "Orphan");
+      host.harness.inspection.sdk.stub("threads.list", async () => []);
+      host.harness.inspection.sdk.stub("threads.spawn", async () => {
+        throw new Error("spawn halted");
+      });
+      setRun(host, run.id, { threadId: null, status: "starting", spawnAttempts: 3 });
+      await reconcileOnce(host);
+      expect((await host.list()).runs[0]).toMatchObject({
+        status: "failed",
+        error: "Interrupted before the worker thread was attached.",
+      });
+    });
+
+    it("breaks nested deadlocks up to cap + maxDepth - 1 and cancels queued children when parent settles", async () => {
+      const host = await setup({ maxConcurrent: 1, maxDepth: 2 });
+      const parent = await host.create("origin", "Parent");
+      // Parent holds the sole slot; its depth-2 child triggers the deadlock breaker.
+      const child1 = await host.create(parent.threadId, "Child 1");
+      expect(child1.status).toBe("running");
+      // Second child cannot exceed cap + maxDepth - 1 = 2, so it queues.
+      const child2 = await host.create(parent.threadId, "Child 2");
+      expect(child2.status).toBe("queued");
+
+      // Settling parent cancels its still-queued child and mentions it in parent's completion report.
+      host.threads.get(parent.threadId)!.status = "idle";
+      await host.harness.behavior.emitThreadEvent("thread.idle", {
+        thread: host.threads.get(parent.threadId)!,
+        lastAssistantText: "Parent finished.",
+      });
+      await new Promise(resolve => setTimeout(resolve, 25));
+
+      const runs = (await host.list()).runs;
+      expect(runs.find(r => r.id === child2.id)!.status).toBe("killed");
+      const parentNotice = sentTo(host, "origin").at(-1)!.input[0]!.text;
+      expect(parentNotice).toContain("1 queued subagent it created was cancelled");
+    });
+
+    it("defers the clock while BB holds a pending spawn or queued resume", async () => {
+      const host = await setup({ maxConcurrent: 2 });
+      let spawnCount = 0;
+      host.harness.inspection.sdk.stub("threads.spawn", async (args: { projectId: string; providerId?: string }) => {
+        const thread = makeThreadResponse({
+          id: `pending-${++spawnCount}`,
+          projectId: args.projectId,
+          environmentId: "environment",
+          providerId: args.providerId ?? "pi",
+          status: "pending",
+          visibility: "hidden",
+        });
+        host.threads.set(thread.id, thread);
+        return thread;
+      });
+      const run = await host.create("origin", "Held by BB", { timeout: 600 });
+      expect(run.status).toBe("starting");
+      expect((await host.list()).runs[0]!.deadline).toBeNull();
+
+      host.threads.get(run.threadId)!.status = "active";
+      await host.harness.behavior.emitThreadEvent("message.dispatched", {
+        entry: { id: "q-1", threadId: run.threadId } as never,
+      });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      const started = (await host.list()).runs[0]!;
+      expect(started.status).toBe("running");
+      expect(started.deadline).toBeGreaterThan(Date.now());
+
+      // Now test a BB-queued resume (delivery: "queued") not falsely settling while idle
+      await host.harness.behavior.callAgentTool("subagent_kill", { id: run.id }, { threadId: "origin" });
+      host.threads.get(run.threadId)!.status = "idle";
+      host.threads.get(run.threadId)!.queuedMessageCount = 1;
+      host.queuedMessages.set(run.threadId, [{ id: "qm-1", threadId: run.threadId, state: "waiting", originPluginId: null }]);
+      host.harness.inspection.sdk.stub("threads.send", async () => ({
+        delivery: "queued",
+        ok: true,
+        queuedMessage: { id: "qm-1" },
+      }) as never);
+
+      const resumed = JSON.parse(
+        (await host.harness.behavior.callAgentTool("subagent_resume", { id: run.id }, { threadId: "origin" })) as string,
+      );
+      expect(resumed.status).toBe("starting");
+      await reconcileOnce(host);
+      expect((await host.list()).runs[0]!.status).toBe("starting");
+    });
+
+    it("rejects the 65th queued run and notifies on background launch failure", async () => {
+      const host = await setup({ maxConcurrent: 1 });
+      const blocker = await host.create("origin", "Blocker");
+      for (let i = 0; i < 64; i++) {
+        const queued = await host.create("origin", `Queued ${i}`);
+        expect(queued.status).toBe("queued");
+      }
+      await expect(host.create("origin", "Queued 65")).rejects.toThrow(/queue for this thread is full/i);
+
+      // Next background spawn fails -> notifies owner
+      let failOnce = true;
+      host.harness.inspection.sdk.stub("threads.spawn", async (args: { projectId: string; providerId?: string }) => {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error("boom on spawn");
+        }
+        const thread = makeThreadResponse({
+          id: "child-recovered",
+          projectId: args.projectId,
+          environmentId: "environment",
+          providerId: args.providerId ?? "pi",
+          status: "active",
+          visibility: "hidden",
+        });
+        host.threads.set(thread.id, thread);
+        return thread;
+      });
+      host.threads.get(blocker.threadId)!.status = "idle";
+      await host.harness.behavior.emitThreadEvent("thread.idle", {
+        thread: host.threads.get(blocker.threadId)!,
+        lastAssistantText: "Done.",
+      });
+      await new Promise(resolve => setTimeout(resolve, 40));
+      const notices = sentTo(host, "origin").map(m => m.input[0]!.text);
+      expect(notices.some(text => text.includes("failed to start") && text.includes("boom on spawn"))).toBe(true);
+    });
+  });
+
+  describe("turn-level output extraction and continuations", () => {
+    it("recovers a 20 KB report before a trailing WorkstreamsRecap stub and keeps Workstreams envelope exact", async () => {
+      const host = await setup();
+      const run = await host.create("origin", "Review sidebar PR.");
+      const report = `:::reply\n# Clean-room review\n${"Detailed analysis of sidebar spacing and grouping logic.\n".repeat(350)}:::`;
+      host.pushEvent(run.threadId, "t1", "turn/started", {});
+      host.pushEvent(run.threadId, "t1", "item/completed", { item: { type: "agentMessage", text: report } });
+      host.pushEvent(run.threadId, "t1", "item/completed", { item: { type: "toolCall", tool: "WorkstreamsRecap" } });
+      host.pushEvent(run.threadId, "t1", "item/completed", {
+        item: { type: "agentMessage", text: "Review delivered above. No files were modified." },
+      });
+      host.pushEvent(run.threadId, "t1", "turn/completed", { status: "completed" });
+      host.setOutput("Review delivered above. No files were modified.", run.threadId);
+
+      host.threads.get(run.threadId)!.status = "idle";
+      await host.harness.behavior.emitThreadEvent("thread.idle", {
+        thread: host.threads.get(run.threadId)!,
+        lastAssistantText: "Review delivered above. No files were modified.",
+      });
+      await new Promise(resolve => setTimeout(resolve, 20));
+
+      const stored = (await host.list()).runs[0]!;
+      expect(stored.status).toBe("completed");
+      expect(stored.output).toBe(report);
+      expect(stored.outputCheck).toMatchObject({ source: "recovered", final: "stub", truncated: false });
+      expect(stored.outputWarning).toBeNull();
+
+      const delivered = sentTo(host, "origin").at(-1)!.input[0]!.text;
+      const header = /^Subagent ("(?:[^"\\]|\\.)*") \(([0-9a-f-]{36})\) completed\./.exec(delivered);
+      const footer = /\nFull transcript: @thread:([a-z0-9_-]+)$/.exec(delivered.trimEnd());
+      expect(header).toBeTruthy();
+      expect(footer).toBeTruthy();
+      const sep = delivered.indexOf("\n", header![0].length);
+      expect(delivered.slice(sep + 1, footer!.index)).toBe(stored.output);
+    });
+
+    it("requests one automatic restatement on a garbled final with no report, then warns if still garbled", async () => {
+      const host = await setup();
+      const run = await host.create("origin", "Audit hooks.");
+      host.pushEvent(run.threadId, "t1", "turn/started", {});
+      host.pushEvent(run.threadId, "t1", "item/completed", { item: { type: "agentMessage", text: "揿" } });
+      host.pushEvent(run.threadId, "t1", "turn/completed", { status: "completed" });
+
+      host.threads.get(run.threadId)!.status = "idle";
+      await host.harness.behavior.emitThreadEvent("thread.idle", {
+        thread: host.threads.get(run.threadId)!,
+        lastAssistantText: "揿",
+      });
+      await new Promise(resolve => setTimeout(resolve, 20));
+
+      // Still running, asked once to restate
+      expect((await host.list()).runs[0]).toMatchObject({ status: "running", restatementRequested: true });
+      expect(sentTo(host, run.threadId).at(-1)!.input[0]!.text).toContain("empty or unreadable");
+
+      // Second idle still garbled -> settles with header Warning:
+      host.pushEvent(run.threadId, "t2", "turn/started", {});
+      host.pushEvent(run.threadId, "t2", "item/completed", { item: { type: "agentMessage", text: "的模型输出结束。" } });
+      host.pushEvent(run.threadId, "t2", "turn/completed", { status: "completed" });
+      await host.harness.behavior.emitThreadEvent("thread.idle", {
+        thread: host.threads.get(run.threadId)!,
+        lastAssistantText: "的模型输出结束。",
+      });
+      await new Promise(resolve => setTimeout(resolve, 20));
+
+      const settled = (await host.list()).runs[0]!;
+      expect(settled.status).toBe("completed");
+      expect(settled.outputWarning).toContain("garbled reply");
+      const delivered = sentTo(host, "origin").at(-1)!.input[0]!.text;
+      expect(delivered.split("\n")[0]).toContain("Warning:");
+    });
+
+    it("defers settlement on environment_directory_update until the next turn completes or grace lapses", async () => {
+      const host = await setup();
+      const run = await host.create("origin", "Review checkout.");
+      host.pushEvent(run.threadId, "t1", "turn/started", {});
+      host.pushEvent(run.threadId, "t1", "system/operation", {
+        operation: "environment_directory_update",
+        status: "completed",
+        metadata: { nextEnvironmentId: "environment", nextPath: "/tmp/review-checkout" },
+      });
+      host.pushEvent(run.threadId, "t1", "item/completed", {
+        item: { type: "agentMessage", text: "Continuing in /tmp/review-checkout." },
+      });
+      host.pushEvent(run.threadId, "t1", "turn/completed", { status: "completed" });
+
+      host.threads.get(run.threadId)!.status = "idle";
+      await host.harness.behavior.emitThreadEvent("thread.idle", {
+        thread: host.threads.get(run.threadId)!,
+        lastAssistantText: "Continuing in /tmp/review-checkout.",
+      });
+      await new Promise(resolve => setTimeout(resolve, 20));
+
+      // Not settled or archived!
+      expect((await host.list()).runs[0]).toMatchObject({
+        status: "running",
+        continuation: { reason: "environment-directory", turnId: "t1", detail: "/tmp/review-checkout" },
+      });
+      expect(host.harness.inspection.sdk.callsTo("threads.archive")).toHaveLength(0);
+
+      // Reconcile also honors the continuation
+      await reconcileOnce(host);
+      expect((await host.list()).runs[0]!.status).toBe("running");
+
+      // Next turn runs and finishes
+      host.threads.get(run.threadId)!.status = "active";
+      await host.harness.behavior.emitThreadEvent("thread.active", { thread: host.threads.get(run.threadId)! });
+      await new Promise(resolve => setTimeout(resolve, 15));
+      expect((await host.list()).runs[0]!.continuation).toBeNull();
+
+      host.pushEvent(run.threadId, "t2", "turn/started", {});
+      host.pushEvent(run.threadId, "t2", "item/completed", {
+        item: { type: "agentMessage", text: "Completed full review in /tmp/review-checkout with zero findings." },
+      });
+      host.pushEvent(run.threadId, "t2", "turn/completed", { status: "completed" });
+      host.threads.get(run.threadId)!.status = "idle";
+      await host.harness.behavior.emitThreadEvent("thread.idle", {
+        thread: host.threads.get(run.threadId)!,
+        lastAssistantText: "Completed full review in /tmp/review-checkout with zero findings.",
+      });
+      await new Promise(resolve => setTimeout(resolve, 20));
+
+      expect((await host.list()).runs[0]).toMatchObject({
+        status: "completed",
+        output: "Completed full review in /tmp/review-checkout with zero findings.",
+      });
+    });
+
+    it("settles with a warning when an environment_directory_update continuation lapses past 60s", async () => {
+      const host = await setup();
+      const run = await host.create("origin", "Review checkout.");
+      host.pushEvent(run.threadId, "t1", "turn/started", {});
+      host.pushEvent(run.threadId, "t1", "system/operation", {
+        operation: "environment_directory_update",
+        status: "completed",
+        metadata: { nextEnvironmentId: "environment", nextPath: "/tmp/review-checkout" },
+      });
+      host.pushEvent(run.threadId, "t1", "item/completed", {
+        item: { type: "agentMessage", text: "Moving to /tmp/review-checkout." },
+      });
+      host.pushEvent(run.threadId, "t1", "turn/completed", { status: "completed" });
+
+      host.threads.get(run.threadId)!.status = "idle";
+      await reconcileOnce(host);
+      expect((await host.list()).runs[0]!.status).toBe("running");
+
+      setRun(host, run.id, {
+        continuation: { reason: "environment-directory", turnId: "t1", detail: "/tmp/review-checkout", since: 1 },
+      });
+      await reconcileOnce(host);
+      const settled = (await host.list()).runs[0]!;
+      expect(settled.status).toBe("completed");
+      expect(settled.outputWarning).toContain("never started");
+    });
+
+    it("defers settlement for queued rows from other plugins but ignores its own queued rows", async () => {
+      const host = await setup();
+      const run = await host.create("origin", "Audit.");
+      host.pushEvent(run.threadId, "t1", "turn/started", {});
+      host.pushEvent(run.threadId, "t1", "item/completed", { item: { type: "agentMessage", text: "Done part 1." } });
+      host.pushEvent(run.threadId, "t1", "turn/completed", { status: "completed" });
+
+      host.threads.get(run.threadId)!.status = "idle";
+      host.threads.get(run.threadId)!.queuedMessageCount = 1;
+      host.queuedMessages.set(run.threadId, [{ id: "q-other", state: "queued", originPluginId: "other-plugin", sendAt: null }]);
+      await reconcileOnce(host);
+      expect((await host.list()).runs[0]!.status).toBe("running");
+
+      // Only our own plugin's queued row -> settles immediately
+      host.queuedMessages.set(run.threadId, [{ id: "q-self", state: "queued", originPluginId: "subagents", sendAt: null }]);
+      await reconcileOnce(host);
+      expect((await host.list()).runs[0]!.status).toBe("completed");
+    });
+
+    it("truncates reports over 32,000 chars with head, tail, and marker and isolates earlier dispatches via sinceSeq", async () => {
+      const host = await setup();
+      const run = await host.create("origin", "Big review.");
+      const bigReport = `:::reply\n${Array.from({ length: 1000 }, (_, i) => `Line ${i}: ${"a".repeat(36)}`).join("\n")}\n:::`;
+      host.pushEvent(run.threadId, "t1", "turn/started", {});
+      host.pushEvent(run.threadId, "t1", "item/completed", { item: { type: "agentMessage", text: bigReport } });
+      host.pushEvent(run.threadId, "t1", "turn/completed", { status: "completed" });
+
+      host.threads.get(run.threadId)!.status = "idle";
+      await reconcileOnce(host);
+      const firstSettled = (await host.list()).runs[0]!;
+      expect(firstSettled.outputCheck).toMatchObject({ truncated: true, originalLength: bigReport.length });
+      expect(firstSettled.output).toContain("characters omitted");
+      expect(firstSettled.output.endsWith(":::")).toBe(true);
+
+      // Resume records sinceSeq so a garbled turn-2 does NOT recover turn-1's old report
+      await host.harness.behavior.callAgentTool(
+        "subagent_resume",
+        { id: run.id, message: "Check tests too." },
+        { threadId: "origin" },
+      );
+      setRun(host, run.id, { restatementRequested: true });
+      host.pushEvent(run.threadId, "t2", "turn/started", {});
+      host.pushEvent(run.threadId, "t2", "item/completed", { item: { type: "agentMessage", text: "揿" } });
+      host.pushEvent(run.threadId, "t2", "turn/completed", { status: "completed" });
+      host.threads.get(run.threadId)!.status = "idle";
+      await reconcileOnce(host);
+
+      const secondSettled = (await host.list()).runs[0]!;
+      expect(secondSettled.outputCheck).toMatchObject({ source: "none", final: "garbled" });
+      expect(secondSettled.output).toBe("揿");
+    });
+  });
+
+  describe("summary throttling", () => {
+    it("ignores experimental_thread.events for non-subagent threads", async () => {
+      const calls: string[] = [];
+      const host = await setup({}, async ({ excerpt }) => {
+        calls.push(excerpt);
+        return excerpt;
+      });
+      await host.harness.behavior.emitThreadEvent("experimental_thread.events", {
+        thread: host.threads.get("origin")!,
+        sequence: 1,
+      });
+      await host.harness.behavior.emitThreadEvent("experimental_thread.events", {
+        thread: makeThreadResponse({ id: "stranger-thread", projectId: "project", status: "active" }),
+        sequence: 2,
+      });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(host.harness.inspection.sdk.callsTo("threads.output")).toHaveLength(0);
+      expect(calls).toEqual([]);
+    });
+
+    it("throttles rapid event bursts and captures the final trailing state", async () => {
+      const calls: string[] = [];
+      const host = await setup(
+        {},
+        {
+          summaryMinIntervalMs: 50,
+          summarizer: async ({ excerpt }) => {
+            calls.push(excerpt);
+            return `S: ${excerpt}`;
+          },
+        },
+      );
+      const run = await host.create("origin", "Audit routes.");
+      for (let i = 1; i <= 5; i++) {
+        host.setOutput(`Progress ${i}`, run.threadId);
+        await host.harness.behavior.emitThreadEvent("experimental_thread.events", {
+          thread: host.threads.get(run.threadId)!,
+          sequence: i,
+        });
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      await new Promise(resolve => setTimeout(resolve, 80));
+      expect(calls.length).toBeLessThanOrEqual(2);
+      expect((await host.list()).runs[0]!.statusSummary).toBe("S: Progress 5");
+    });
+
+    it("does not block kill or settle behind a slow summary and drops late stale commits", async () => {
+      let releaseSummary!: (value: string) => void;
+      const host = await setup({}, async ({ excerpt }) => {
+        if (excerpt === "In-flight draft") {
+          return new Promise<string>(resolve => {
+            releaseSummary = resolve;
+          });
+        }
+        return `Final: ${excerpt}`;
+      });
+      const run = await host.create("origin", "Slow summary.");
+      host.setOutput("In-flight draft", run.threadId);
+      await host.harness.behavior.emitThreadEvent("experimental_thread.events", {
+        thread: host.threads.get(run.threadId)!,
+        sequence: 1,
+      });
+      await new Promise(resolve => setTimeout(resolve, 15));
+
+      host.setOutput("Stopped partial work", run.threadId);
+      const killed = JSON.parse(
+        (await host.harness.behavior.callAgentTool("subagent_kill", { id: run.id }, { threadId: "origin" })) as string,
+      );
+      expect(killed.status).toBe("killed");
+      expect(killed.statusSummary).toBe("Final: Stopped partial work");
+
+      releaseSummary("Stale summary");
+      await new Promise(resolve => setTimeout(resolve, 15));
+      expect((await host.list()).runs[0]!.statusSummary).toBe("Final: Stopped partial work");
+    });
+
+    it("skips reconcile summarization when unchanged and still summarizes tail changes past 32,000 chars", async () => {
+      const calls: string[] = [];
+      const host = await setup(
+        {},
+        {
+          summaryMinIntervalMs: 10,
+          summarizer: async ({ excerpt }) => {
+            calls.push(excerpt);
+            return `Tail: ${excerpt.slice(-8)}`;
+          },
+        },
+      );
+      const run = await host.create("origin", "Long output.");
+      const prefix = "x".repeat(35_000);
+      host.setOutput(`${prefix}PART-ONE`, run.threadId);
+      await host.harness.behavior.emitThreadEvent("experimental_thread.events", {
+        thread: host.threads.get(run.threadId)!,
+        sequence: 1,
+      });
+      await new Promise(resolve => setTimeout(resolve, 25));
+      expect(calls).toHaveLength(1);
+
+      // Reconcile with unchanged output does not call summarizer again
+      setRun(host, run.id, { summaryUpdatedAt: 1 });
+      await reconcileOnce(host);
+      await new Promise(resolve => setTimeout(resolve, 25));
+      expect(calls).toHaveLength(1);
+
+      // Tail change past 32,000 chars triggers a new summary
+      host.setOutput(`${prefix}PART-TWO`, run.threadId);
+      await host.harness.behavior.emitThreadEvent("experimental_thread.events", {
+        thread: host.threads.get(run.threadId)!,
+        sequence: 2,
+      });
+      await new Promise(resolve => setTimeout(resolve, 25));
+      expect(calls).toHaveLength(2);
+      expect((await host.list()).runs[0]!.statusSummary).toBe("Tail: PART-TWO");
+    });
   });
 });

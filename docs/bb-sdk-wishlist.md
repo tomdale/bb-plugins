@@ -8,6 +8,57 @@ Add an entry when an SDK limit shapes a design. Each entry states the observed
 BB and SDK versions, so later entries can be rechecked against newer releases.
 Set **Status** to _filed_ with a link once a request goes upstream.
 
+## Per-group concurrency limits and queue cancellation
+
+- **Status:** not filed
+- **Tested on:** BB 0.49.0 / Subagents builds against SDK 0.6.99
+- **Use case:** Subagents limits active workers per original thread while letting
+  agents fan out 6–12 runs without hitting cap errors
+- **Limit:** BB's built-in `concurrency-limit` plugin covers only global and
+  per-host scopes. `bb.experimental_hooks.on("message.dispatch")` is
+  experimental, runs under a single server-wide lock, releases plugin holds
+  while a plugin is reloading, and exposes no API to cancel a single held row
+- **Workaround:** Subagents stores queued runs in its own SQLite table, drains
+  them synchronously inside a transaction when working slots open, and defers
+  each run's timeout clock until BB starts its turn
+- **Possible API:** `threads.spawn({ concurrencyGroup: { key, limit } })` plus
+  `threads.queue.delete({ queuedMessageId })`, letting core manage group
+  queuing with native queue cards and reload durability
+
+## Turn-scoped assistant output and turn-end continuation signal
+
+- **Status:** not filed
+- **Tested on:** BB 0.49.0 / Subagents builds against SDK 0.6.99
+- **Use case:** Subagents extracts a worker's full report when it finishes and
+  avoids archiving a worker whose turn ended only because BB is about to start
+  an automatic follow-up (such as after `update_environment_directory`)
+- **Limit:** `threads.output` returns only the last top-level `agentMessage`,
+  dropping earlier reports when a worker runs a trailing tool call and emits a
+  closing stub or stop token. `thread.idle` fires before BB enqueues turn-end
+  follow-ups and includes no indicator that a continuation turn is pending
+- **Workaround:** Subagents pages `threads.events.list` across up to 3 recent
+  top-level turns to classify and recover substantive assistant messages, waits
+  1.5 seconds before checking `threads.get` and `queuedMessages.list`, and
+  matches `system/operation` `environment_directory_update` rows with a
+  60-second grace window
+- **Possible API:** a turn-scoped `threads.output({ threadId, scope: "last-turn" })`
+  returning all top-level assistant messages for the latest turn, and a
+  `continuationPending` boolean on `thread.idle` payloads
+
+## Subscribe to thread events for selected threads
+
+- **Status:** not filed
+- **Tested on:** BB 0.49.0 / Subagents builds against SDK 0.6.99
+- **Use case:** Subagents tracks progress and completion only for worker threads
+  it spawned, without waking on every user thread's streaming events
+- **Limit:** `bb.events.on("experimental_thread.events")`, `thread.idle`, and
+  `thread.failed` invoke the plugin's handlers for every thread in BB, causing
+  over 100,000 calls across unrelated threads
+- **Workaround:** Subagents keeps an in-memory `Map<threadId, runId>` of
+  working worker threads and returns immediately on map misses
+- **Possible API:** an optional filter on `bb.events.on(name, handler, { filter: { originPluginId } })`
+  so core skips handler dispatch for unrelated threads
+
 ## Keep composer settings editable while a plugin question is pending
 
 - **Status:** not filed

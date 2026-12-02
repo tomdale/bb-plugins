@@ -1,9 +1,10 @@
 import type { PluginContentScriptRegistration } from "@get-bb/plugin-sdk/app";
 
-/** One root thread's active background subagent count. */
+/** One root thread's active background subagent counts. */
 interface ActiveRoot {
   threadId: string;
   working: number;
+  queued?: number;
 }
 
 const POLL_INTERVAL_MS = 5000;
@@ -13,10 +14,26 @@ function plural(count: number): string {
 }
 
 function statusFor(entry: ActiveRoot) {
+  const working = entry.working ?? 0;
+  const queued = entry.queued ?? 0;
+  if (working > 0 && queued > 0) {
+    return {
+      icon: "Bot",
+      label: `${working} subagent${plural(working)} running, ${queued} queued`,
+      tone: "running",
+    } as const;
+  }
+  if (working > 0) {
+    return {
+      icon: "Bot",
+      label: `${working} subagent${plural(working)} running`,
+      tone: "running",
+    } as const;
+  }
   return {
     icon: "Bot",
-    label: `${entry.working} subagent${plural(entry.working)} running`,
-    tone: "running",
+    label: `${queued} subagent${plural(queued)} queued`,
+    tone: "default",
   } as const;
 }
 
@@ -51,7 +68,7 @@ export const rowStatusScript: PluginContentScriptRegistration = {
         if (stopped || context.signal.aborted) return;
         const seen = new Set<string>();
         for (const entry of Array.isArray(data.roots) ? data.roots : []) {
-          if (typeof entry?.threadId !== "string" || !(entry.working > 0)) continue;
+          if (typeof entry?.threadId !== "string" || !((entry.working ?? 0) + (entry.queued ?? 0) > 0)) continue;
           seen.add(entry.threadId);
           setStatus(entry.threadId, statusFor(entry));
           active.add(entry.threadId);

@@ -1,12 +1,61 @@
 import type { Run } from "./contracts.ts";
 
-/** A run that is still doing background work. */
+/** A run holding an active execution slot. */
 export function runIsWorking(run: Pick<Run, "status">): boolean {
   return run.status === "starting" || run.status === "running" || run.status === "winding-down";
 }
 
+/** A run waiting in the per-root queue for a working slot. */
+export function runIsQueued(run: Pick<Run, "status">): boolean {
+  return run.status === "queued";
+}
+
+/** A run that is either working or queued. */
+export function runIsActive(run: Pick<Run, "status">): boolean {
+  return runIsWorking(run) || runIsQueued(run);
+}
+
+/** Priority order for queued runs: deeper work first, then oldest queued. */
+export function compareQueueOrder(
+  a: Pick<Run, "depth" | "queuedAt" | "createdAt" | "id">,
+  b: Pick<Run, "depth" | "queuedAt" | "createdAt" | "id">,
+): number {
+  if (a.depth !== b.depth) return b.depth - a.depth;
+  const aAt = a.queuedAt ?? a.createdAt;
+  const bAt = b.queuedAt ?? b.createdAt;
+  if (aAt !== bAt) return aAt - bAt;
+  if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+  return a.id.localeCompare(b.id);
+}
+
+/** 1-based queue position per queued run within each root thread. */
+export function queuePositions(
+  runs: readonly Pick<Run, "id" | "rootThreadId" | "control" | "status" | "depth" | "queuedAt" | "createdAt">[],
+): Map<string, number> {
+  const byRoot = new Map<
+    string,
+    Pick<Run, "id" | "rootThreadId" | "control" | "status" | "depth" | "queuedAt" | "createdAt">[]
+  >();
+  for (const run of runs) {
+    if (run.control !== "agent" || run.status !== "queued") continue;
+    const list = byRoot.get(run.rootThreadId) ?? [];
+    list.push(run);
+    byRoot.set(run.rootThreadId, list);
+  }
+  const positions = new Map<string, number>();
+  for (const list of byRoot.values()) {
+    list.sort(compareQueueOrder);
+    for (let i = 0; i < list.length; i++) {
+      positions.set(list[i]!.id, i + 1);
+    }
+  }
+  return positions;
+}
+
 export function runStatusLabel(run: Pick<Run, "status">): string {
   switch (run.status) {
+    case "queued":
+      return "Queued";
     case "starting":
       return "Starting";
     case "running":
@@ -26,6 +75,8 @@ export function runStatusLabel(run: Pick<Run, "status">): string {
 
 export function runStatusGlyph(run: Pick<Run, "status">): string {
   switch (run.status) {
+    case "queued":
+      return "⋯";
     case "starting":
       return "◌";
     case "running":
@@ -43,10 +94,12 @@ export function runStatusGlyph(run: Pick<Run, "status">): string {
 
 /**
  * Row state note shown only when the group heading + glyph do not already state
- * the exact condition (Starting in Active; Failed, Stopped, or Timed out in Inactive).
+ * the exact condition (Queued or Starting in Active; Failed, Stopped, or Timed out in Inactive).
  */
 export function runStateNote(run: Pick<Run, "status">): string {
   switch (run.status) {
+    case "queued":
+      return "Queued";
     case "starting":
       return "Starting";
     case "failed":
@@ -196,14 +249,14 @@ export interface RunTreeNode {
 }
 
 export function subtreeIsActive(node: RunTreeNode): boolean {
-  if (runIsWorking(node.run)) return true;
+  if (runIsActive(node.run)) return true;
   return node.children.some(subtreeIsActive);
 }
 
 /**
  * Reconstructs parent -> child trees from `ownerThreadId` and `threadId`,
  * ordering siblings newest-first, and groups root trees into Active (any node
- * in the subtree is working) followed by Inactive (all nodes in the subtree settled).
+ * in the subtree is working or queued) followed by Inactive (all nodes settled).
  */
 export function buildRunTrees(runs: readonly Run[]): {
   activeTrees: RunTreeNode[];
@@ -252,6 +305,8 @@ export function buildRunTrees(runs: readonly Run[]): {
 export interface RunSummary {
   /** Working runs the agent controls. */
   working: number;
+  /** Runs queued for an available working slot. */
+  queued: number;
   /** Runs that ended in failure, kill, or timeout. */
   failed: number;
   /** Runs that ended successfully. */
@@ -259,9 +314,10 @@ export interface RunSummary {
 }
 
 export function summarizeRuns(runs: readonly Pick<Run, "status">[]): RunSummary {
-  const summary: RunSummary = { working: 0, failed: 0, settled: 0 };
+  const summary: RunSummary = { working: 0, queued: 0, failed: 0, settled: 0 };
   for (const run of runs) {
     if (runIsWorking(run)) summary.working++;
+    else if (runIsQueued(run)) summary.queued++;
     else if (run.status === "completed") summary.settled++;
     else summary.failed++;
   }
@@ -272,6 +328,7 @@ export function summarizeRuns(runs: readonly Pick<Run, "status">[]): RunSummary 
 export function summaryLine(summary: RunSummary): string {
   const parts: string[] = [];
   if (summary.working > 0) parts.push(`${summary.working} running`);
+  if (summary.queued > 0) parts.push(`${summary.queued} queued`);
   if (summary.failed > 0) parts.push(`${summary.failed} failed`);
   if (summary.settled > 0) parts.push(`${summary.settled} completed`);
   return parts.join(" · ");

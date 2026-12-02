@@ -16,8 +16,9 @@ import {
   buildRunTrees,
   extractOneSentenceSummary,
   formatModelDisplayName,
+  queuePositions,
   reasoningLevelLabel,
-  runIsWorking,
+  runIsActive,
   runStateNote,
   runStatusGlyph,
   runStatusLabel,
@@ -150,18 +151,21 @@ function RunTree({
   node,
   providers,
   catalogLabels,
+  positions,
   onSelect,
 }: {
   node: RunTreeNode;
   providers: ProviderDirectory;
   catalogLabels: CatalogModelLabels;
+  positions: ReadonlyMap<string, number>;
   onSelect: (id: string) => void;
 }) {
   const { run, children } = node;
-  const active = runIsWorking(run);
-  const note = runStateNote(run);
+  const active = runIsActive(run);
+  const position = positions.get(run.id);
+  const note = run.status === "queued" && position ? `Queued #${position}` : runStateNote(run);
   const age = relativeAge(run.createdAt);
-  const statusText = runStatusLabel(run);
+  const statusText = run.status === "queued" && position ? `Queued #${position}` : runStatusLabel(run);
   return (
     <div className="flex flex-col gap-1">
       <button
@@ -202,6 +206,7 @@ function RunTree({
               node={child}
               providers={providers}
               catalogLabels={catalogLabels}
+              positions={positions}
               onSelect={onSelect}
             />
           ))}
@@ -236,6 +241,7 @@ export function SubagentsPanel({
     () => buildRunTrees(runs),
     [runs],
   );
+  const positions = useMemo(() => queuePositions(runs), [runs]);
 
   const selected = useMemo(
     () => (selectedId !== null ? runs.find(run => run.id === selectedId) : undefined),
@@ -300,6 +306,7 @@ export function SubagentsPanel({
                       node={node}
                       providers={providers}
                       catalogLabels={catalogLabels}
+                      positions={positions}
                       onSelect={selectRun}
                     />
                   ))}
@@ -316,6 +323,7 @@ export function SubagentsPanel({
                       node={node}
                       providers={providers}
                       catalogLabels={catalogLabels}
+                      positions={positions}
                       onSelect={selectRun}
                     />
                   ))}
@@ -371,7 +379,13 @@ export function SubagentsPanel({
             </div>
             <div className="flex items-center justify-between gap-2 text-xs leading-4 tabular-nums text-muted-foreground">
               <span>
-                <span aria-hidden="true">{runStatusGlyph(selected)}</span> {runStatusLabel(selected)}              </span>
+                <span aria-hidden="true">{runStatusGlyph(selected)}</span>{" "}
+                {selected.status === "queued" && selected.pendingResume
+                  ? "Queued to resume"
+                  : selected.status === "starting" && selected.threadId
+                    ? "Waiting for BB to start the worker"
+                    : runStatusLabel(selected)}
+              </span>
               <span className="flex gap-2">
                 {selected.resumeCount > 0 && <span>Resumed {selected.resumeCount}×</span>}
                 <span>{relativeAge(selected.createdAt)}</span>
@@ -411,6 +425,14 @@ export function SubagentsPanel({
                 {selected.error}
               </div>
             )}
+            {selected.outputWarning && (
+              <div
+                role="status"
+                className="rounded border border-border bg-muted/50 px-2 py-1 text-xs leading-4 text-muted-foreground"
+              >
+                {selected.outputWarning}
+              </div>
+            )}
           </div>
           {selected.threadId ? (
             <ThreadChat
@@ -424,7 +446,9 @@ export function SubagentsPanel({
               role="status"
               className="flex flex-1 items-center justify-center p-6 text-center text-xs text-muted-foreground"
             >
-              Starting worker thread…
+              {selected.status === "queued"
+                ? "Queued. It starts when a running subagent in this thread finishes; its time limit starts then."
+                : "Starting worker thread…"}
             </div>
           )}
         </>

@@ -7,6 +7,7 @@ import { rowStatusScript } from "./row-status.ts";
 interface ActiveRoot {
   threadId: string;
   working: number;
+  queued?: number;
 }
 
 type PolledPayload = { status?: number; body?: { roots: ActiveRoot[] } } | Error;
@@ -65,6 +66,30 @@ describe("row-status content script through the harness", () => {
       icon: "Bot",
       label: "2 subagents running",
       tone: "running",
+    });
+  });
+
+  it("shows running + queued counts and uses default tone when only queued runs exist", async () => {
+    responses = [
+      {
+        body: {
+          roots: [
+            { threadId: "both", working: 4, queued: 3 },
+            { threadId: "queued-only", working: 0, queued: 2 },
+          ],
+        },
+      },
+    ];
+    const mounted = await mountScripts({ pluginId: "subagents" });
+    expect(mounted.inspection.getThreadRowStatus("both")).toEqual({
+      icon: "Bot",
+      label: "4 subagents running, 3 queued",
+      tone: "running",
+    });
+    expect(mounted.inspection.getThreadRowStatus("queued-only")).toEqual({
+      icon: "Bot",
+      label: "2 subagents queued",
+      tone: "default",
     });
   });
 

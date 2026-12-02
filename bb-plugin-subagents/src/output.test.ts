@@ -1,0 +1,222 @@
+import { describe, expect, it } from "vitest";
+import { boundOutput, classifyMessage, completionEnvelope, OUTPUT_LIMIT, selectFinalOnly, selectOutput } from "./output.ts";
+import type { TurnFacts, TurnWindow } from "./transcript.ts";
+
+function makeTurn(turnId: string, items: TurnFacts["items"]): TurnFacts {
+  return { turnId, startedSeq: 1, completion: "completed", items, operations: [] };
+}
+
+describe("classifyMessage", () => {
+  const englishTask = "Review the sidebar architecture and tests in src/app/sidebar and report findings.";
+
+  it("classifies empty and whitespace-only replies as empty", () => {
+    expect(classifyMessage("", englishTask)).toBe("empty");
+    expect(classifyMessage("   \n\t  ", englishTask)).toBe("empty");
+  });
+
+  it("classifies observed stub pointers as stub", () => {
+    expect(classifyMessage("Review delivered above. No files were modified.", englishTask)).toBe("stub");
+    expect(classifyMessage("Review complete — findings are in the reply block above.", englishTask)).toBe("stub");
+    expect(classifyMessage("The review is above the recap card. Read-only analysis only.", englishTask)).toBe("stub");
+    expect(classifyMessage("See my previous reply for the full list.", englishTask)).toBe("stub");
+    expect(classifyMessage("All findings were already delivered.", englishTask)).toBe("stub");
+  });
+
+  it("classifies garbled tokens and cross-script stop artifacts as garbled", () => {
+    expect(classifyMessage("揿", englishTask)).toBe("garbled");
+    expect(classifyMessage("的模型输出结束。", englishTask)).toBe("garbled");
+    expect(classifyMessage("<|im_end|>", englishTask)).toBe("garbled");
+    expect(classifyMessage("…", englishTask)).toBe("garbled");
+    expect(classifyMessage("ok\uFFFD", englishTask)).toBe("garbled");
+  });
+
+  it("keeps legitimate short English replies and matching non-Latin tasks as ok", () => {
+    expect(classifyMessage("Coverage is above 90%.", englishTask)).toBe("ok");
+    expect(classifyMessage("Done.", englishTask)).toBe("ok");
+    expect(classifyMessage("已完成所有路由的安全审查。", "请审查所有路由的权限检查并给出中文结论。")).toBe("ok");
+  });
+});
+
+describe("selectOutput", () => {
+  const task = "Review src/app/sidebar and write a thorough clean-room report.";
+  const report = `${"Detailed finding about sidebar layout and state synchronization. ".repeat(30)}\n:::`;
+
+  it("returns the final message directly when ok", () => {
+    const window: TurnWindow = {
+      turns: [makeTurn("t1", [{ seq: 2, kind: "message", text: "All checks passed with zero issues." }])],
+      exhaustive: true,
+    };
+    expect(selectOutput(window, task)).toMatchObject({
+      source: "final",
+      final: "ok",
+      text: "All checks passed with zero issues.",
+      warning: null,
+    });
+  });
+
+  it("recovers an earlier substantive message when the final message is a stub without warning", () => {
+    const window: TurnWindow = {
+      turns: [
+        makeTurn("t1", [
+          { seq: 2, kind: "message", text: report },
+          { seq: 3, kind: "tool", name: "WorkstreamsRecap" },
+          { seq: 4, kind: "message", text: "Review delivered above. No files were modified." },
+        ]),
+      ],
+      exhaustive: true,
+    };
+    expect(selectOutput(window, task)).toMatchObject({
+      source: "recovered",
+      final: "stub",
+      text: report,
+      verdictText: report,
+      warning: null,
+    });
+  });
+
+  it("recovers an earlier substantive message with a warning when the final is garbled or empty", () => {
+    const garbledWindow: TurnWindow = {
+      turns: [
+        makeTurn("t1", [
+          { seq: 2, kind: "message", text: report },
+          { seq: 3, kind: "tool", name: "WorkstreamsRecap" },
+          { seq: 4, kind: "message", text: "揿" },
+        ]),
+      ],
+      exhaustive: true,
+    };
+    const garbled = selectOutput(garbledWindow, task);
+    expect(garbled).toMatchObject({ source: "recovered", final: "garbled", text: report });
+    expect(garbled.warning).toContain('"揿"');
+
+    const emptyWindow: TurnWindow = {
+      turns: [
+        makeTurn("t1", [
+          { seq: 2, kind: "message", text: report },
+          { seq: 3, kind: "tool", name: "cleanup" },
+        ]),
+      ],
+      exhaustive: true,
+    };
+    // Turn ended on a tool call, so final message is `report` itself (wait: last message item IS `report`!).
+    expect(selectOutput(emptyWindow, task)).toMatchObject({ source: "final", text: report, warning: null });
+
+    const explicitEmptyWindow: TurnWindow = {
+      turns: [
+        makeTurn("t1", [
+          { seq: 2, kind: "message", text: report },
+          { seq: 3, kind: "tool", name: "WorkstreamsRecap" },
+          { seq: 4, kind: "message", text: "   " },
+        ]),
+      ],
+      exhaustive: true,
+    };
+    const empty = selectOutput(explicitEmptyWindow, task);
+    expect(empty).toMatchObject({ source: "recovered", final: "empty", text: report });
+    expect(empty.warning).toContain("empty");
+  });
+
+  it("recovers from an earlier turn in the window but keeps verdictText on the latest turn", () => {
+    const window: TurnWindow = {
+      turns: [
+        makeTurn("t2", [{ seq: 10, kind: "message", text: "揿" }]),
+        makeTurn("t1", [{ seq: 2, kind: "message", text: `COMPLETE\n${report}` }]),
+      ],
+      exhaustive: true,
+    };
+    const selected = selectOutput(window, task);
+    expect(selected.source).toBe("recovered");
+    expect(selected.fromLatestTurn).toBe(false);
+    expect(selected.text).toContain("COMPLETE");
+    expect(selected.verdictText).toBe("揿");
+  });
+
+  it("applies the combined structural guard only when an earlier long report precedes trailing tools and a short closing message", () => {
+    const longReport = "Finding details covering CSRF validation across endpoints. ".repeat(35);
+    const shortNote = "No files were modified during this audit.";
+    const combined = selectOutput(
+      {
+        turns: [
+          makeTurn("t1", [
+            { seq: 2, kind: "message", text: longReport },
+            { seq: 3, kind: "tool", name: "WorkstreamsRecap" },
+            { seq: 4, kind: "message", text: shortNote },
+          ]),
+        ],
+        exhaustive: true,
+      },
+      task,
+    );
+    expect(combined.source).toBe("combined");
+    expect(combined.text).toBe(`${longReport}\n\n${shortNote}`);
+
+    const planning = "I will read the sidebar files and run tests first.";
+    const notCombined = selectOutput(
+      {
+        turns: [
+          makeTurn("t1", [
+            { seq: 2, kind: "message", text: planning },
+            { seq: 3, kind: "tool", name: "bash" },
+            { seq: 4, kind: "message", text: "All tests pass." },
+          ]),
+        ],
+        exhaustive: true,
+      },
+      task,
+    );
+    expect(notCombined.source).toBe("final");
+    expect(notCombined.text).toBe("All tests pass.");
+  });
+
+  it("returns source none with a clear warning when no recoverable report exists", () => {
+    const none = selectOutput(
+      {
+        turns: [makeTurn("t1", [{ seq: 2, kind: "message", text: "的模型输出结束。" }])],
+        exhaustive: true,
+      },
+      task,
+    );
+    expect(none.source).toBe("none");
+    expect(none.final).toBe("garbled");
+    expect(none.warning).toContain("garbled reply");
+    expect(selectFinalOnly("", task).warning).toContain("empty reply");
+  });
+});
+
+describe("boundOutput and completionEnvelope", () => {
+  it("preserves head, tail, closing fence, and omission marker above OUTPUT_LIMIT", () => {
+    const lines = Array.from({ length: 1200 }, (_, i) => `Line ${i}: ${"x".repeat(35)}`);
+    const full = `:::reply\n${lines.join("\n")}\n:::`;
+    expect(full.length).toBeGreaterThan(OUTPUT_LIMIT);
+    const bounded = boundOutput(full);
+    expect(bounded.truncated).toBe(true);
+    expect(bounded.originalLength).toBe(full.length);
+    expect(bounded.text.length).toBeLessThanOrEqual(OUTPUT_LIMIT);
+    expect(bounded.text.startsWith(":::reply\nLine 0:")).toBe(true);
+    expect(bounded.text.endsWith(":::")).toBe(true);
+    expect(bounded.text).toContain("characters omitted; the full report is in the worker transcript linked below");
+  });
+
+  it("collapses header error and warning onto one line so Workstreams envelope parsing matches run.output exactly", () => {
+    const run = {
+      id: "14403e24-4f00-4c52-bb19-2f23e98aa6a4",
+      title: "Review sidebar",
+      status: "completed" as const,
+      error: "First line\nSecond line",
+      output: ":::reply\nAll good.\n:::",
+      outputWarning: 'The worker\'s final message was garbled ("揿"); delivered its last substantive message instead.',
+      threadId: "thr_abc123",
+    };
+    const envelope = completionEnvelope(run);
+    const headerMatch = /^Subagent ("(?:[^"\\]|\\.)*") \(([0-9a-f-]{36})\) (completed|failed|killed|timed-out)\./.exec(
+      envelope,
+    );
+    const footerMatch = /\nFull transcript: @thread:(thr_[a-z0-9]+)$/.exec(envelope.trimEnd());
+    expect(headerMatch).toBeTruthy();
+    expect(footerMatch).toBeTruthy();
+    const firstNewline = envelope.indexOf("\n", headerMatch![0].length);
+    const parsedOutput = envelope.slice(firstNewline + 1, footerMatch!.index);
+    expect(parsedOutput).toBe(run.output);
+    expect(envelope.slice(headerMatch![0].length, firstNewline)).toContain("Warning:");
+  });
+});
