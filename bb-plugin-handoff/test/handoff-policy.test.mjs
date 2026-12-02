@@ -62,8 +62,19 @@ test("an ambiguous split goes to the user before anything is spawned", () => {
 
 test("the successor prompt carries the marker phrase and the work that stays", () => {
   assert.match(spawn, /the user's handoff instruction verbatim, keeping the phrase that marks the moving item/);
+  assert.match(spawn, /decisions already made with their reasons, dismissed or out-of-scope items, and explicit user corrections/);
+  assert.match(spawn, /inherited versus in-scope findings when continuing a review or multi-PR session/);
   assert.match(spawn, /the items that stay here, so the successor leaves them alone/);
   assert.match(spawn, /a takeover successor owns the work this thread was chartered to do and its publish/);
+});
+
+test("model selection allows escalating from fast triage threads when handing off high-authority work", () => {
+  assert.match(spawn, /Match this thread's model by default/);
+  assert.match(spawn, /fast or lightweight triage thread hands off merge, publish, or deep review authority/);
+});
+
+test("takeover cleanup forbids deleting the running thread's own workspace directory", () => {
+  assert.match(takeover, /Never delete this thread's own workspace directory while this thread still needs to run turns there/);
 });
 
 test("tangential delegation keeps the source open and proposes resuming primary work", () => {

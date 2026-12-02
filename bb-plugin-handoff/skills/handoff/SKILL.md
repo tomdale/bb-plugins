@@ -70,7 +70,10 @@ Spawn a top-level thread: no `--parent-self`, no `--parent-thread`, no
 `--lifecycle-owner-thread`. The successor outlives this thread's archive and
 reports to the user.
 
-Match this thread's model so the successor runs as this one is running:
+Match this thread's model by default so the successor runs as this one is
+running (when a fast or lightweight triage thread hands off merge, publish, or
+deep review authority, choose a stronger reasoning model from
+`bb provider models` or ask the user):
 
 ```sh
 bb thread show --self --json | jq -r .thread.providerId
@@ -116,7 +119,11 @@ The successor starts with no conversation history, so the prompt carries:
 - the user's handoff instruction verbatim, keeping the phrase that marks the
   moving item
 - the task: goal, done criteria, what is finished, what remains, decisions
-  already made
+  already made with their reasons, dismissed or out-of-scope items, and
+  explicit user corrections (voice, style, and scope rules) so the successor
+  does not re-litigate settled points or repeat corrected phrasing
+- inherited versus in-scope findings when continuing a review or multi-PR
+  session
 - the items that stay here, so the successor leaves them alone
 - the state to build on: workspace path, branch, commits, PR, files it will
   edit, the verification run and its result
@@ -154,9 +161,11 @@ archiving:
    repository skill that owns publish and cleanup. A successor in its own
    worktree starts from origin, not from this disk.
 3. Remove only what nothing else uses: merged local branches, finished task
-   worktrees, temporary files, environments whose threads are gone. A finished
-   Workforest worktree closes with `wf delete <repo-name>/<slug>`, which keeps
-   the branch and cached mirror and refuses dirty or unmerged work.
+   worktrees, temporary files, environments whose threads are gone. Never
+   delete this thread's own workspace directory while this thread still needs
+   to run turns there; BB rejects turns when the thread directory is missing. A
+   finished Workforest worktree closes with `wf delete <repo-name>/<slug>`,
+   which keeps the branch and cached mirror and refuses dirty or unmerged work.
 4. Run `bb thread archive --self`. Complete any confirmation BB presents; if
    the user cancels, keep this thread open.
 
