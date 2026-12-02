@@ -1171,3 +1171,30 @@ ProviderModelPickerValue, outputSchema?, maxTokens, signal })` returning text
 - **Possible API:** a `list` setting type with an item schema, or a
   `hidden: true` flag that keeps a setting out of the generated form while
   `bb plugin config` and `useSettings` still reach it
+
+## Dedicated header controls and menus on thread actions
+
+- **Status:** not filed
+- **Tested on:** BB 0.50.1 / host SDK 0.6.217; Workstreams pins SDK 0.6.216
+- **Use case:** Workstreams places two compact controls in the open thread's
+  header: an icon-only Archive button and a Snooze split button that snoozes
+  with the default preset on click, opens a dropdown with presets and a
+  **Custom…** dialog, and turns into a `Snoozed <time>` pill with **Wake now**
+  while snoozed
+- **Limit:** BB removed `app.slots.experimental_threadHeaderAction` from SDK
+  typings and replaced it with `app.slots.experimental_threadAction` using
+  `placement: "header"`. `ThreadDetailHeader.tsx` combines every plugin's
+  header thread actions into one `SplitButton`: when files have uncommitted
+  changes, Git's `Commit` action (`group: "git"`) appears on the button face
+  and later groups go into its dropdown. Header thread actions also ignore
+  `choices`, cannot render icon-only buttons or custom state pills, and move
+  into the thread `⋯` menu on phones and narrow split panes (`< 560px`)
+- **Workaround:** Workstreams registers `SnoozeHeaderAction` and
+  `ArchiveHeaderAction` on the runtime legacy `experimental_threadHeaderAction`
+  alias through a small local `.d.ts` declaration
+  (`src/app/header/threadHeaderActionSlot.d.ts`) and accepts the
+  `bb plugin build` deprecation warning
+- **Possible API:** allow `placement: "header"` thread actions to opt into an
+  independent header slot (icon-only or pill button), render `choices` in a
+  split-button menu with an optional custom action trigger, and control narrow
+  header collapse without sharing Git's `Commit` split button
