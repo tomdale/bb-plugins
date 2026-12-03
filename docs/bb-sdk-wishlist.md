@@ -8,6 +8,31 @@ Add an entry when an SDK limit shapes a design. Each entry states the observed
 BB and SDK versions, so later entries can be rechecked against newer releases.
 Set **Status** to _filed_ with a link once a request goes upstream.
 
+## Exclude or replace native BB actions in thread menus
+
+- **Status:** not filed
+- **Tested on:** BB 0.51.0 / Workstreams pins SDK 0.6.216 (host SDK 0.6.220)
+- **Use case:** Workstreams derives each thread's BB section from its workstream,
+  registers **Move to workstream** (`workstreams/move-to-workstream`) through
+  `app.slots.experimental_threadAction`, and delegates Sidebar, Overview, and
+  phone Home row menus to `experimental_ThreadActionsContextMenu`. Moving a
+  thread through BB's native **Move to section** conflicts with that rule, so
+  Workstreams' reconciler records and reverts the change
+- **Limit:** `PluginThreadActionsMenuBaseProps` (`experimental_ThreadActionsMenu`
+  and `experimental_ThreadActionsContextMenu`) supports adding `inline` items
+  but offers no way to omit built-in `bb--core/*` actions, and
+  `PluginThreadActionRegistration` offers no `replaces` field. BB therefore
+  renders **Move to section** right above **Move to workstream** in the thread
+  header **⋯** menu and in every `experimental_ThreadActionsContextMenu` surface
+- **Workaround:** Workstreams lists **Move to workstream** alongside BB's
+  native **Move to section** in every thread menu and lets its reconciler
+  revert direct section moves
+- **Possible API:** an optional `replaces?: string` (such as
+  `"bb--core/moveToSection"`) on `PluginThreadActionRegistration` when the
+  registering plugin holds the active `experimental_threadList` slot (covering
+  the thread header menu as well), and/or an `exclude?: readonly string[]` prop
+  on `experimental_ThreadActionsMenu` and `experimental_ThreadActionsContextMenu`
+
 ## Prevent `experimental_ProviderModelPicker` from firing `onChange` without user input
 
 - **Status:** not filed
