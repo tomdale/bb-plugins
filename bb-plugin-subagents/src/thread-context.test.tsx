@@ -47,7 +47,15 @@ it("hides the empty card, then lists working, queued and newest settled runs wit
     makeRun({ id: "failed", title: "Failed run", status: "failed", createdAt: now - 180_000 }),
   ];
   await slot.behavior.emitRealtime("changed", { threadId: thread.threadId });
-  expect(await slot.findByText("3 running · 2 queued")).toBeTruthy();
+  const summary = await slot.findByText("3 running · 2 queued");
+  expect(summary.tagName).toBe("SPAN");
+  expect(summary.className).toContain("text-xs");
+  expect(summary.className).toContain("leading-5");
+  expect(summary.className).toContain("tabular-nums");
+  const openButton = slot.getByRole("button", { name: "Open Subagents" });
+  expect(openButton.textContent).toBe("Open");
+  expect(openButton.className).toContain("h-5");
+  expect(openButton.querySelector("[data-icon]")).toBeNull();
   expect(slot.getByRole("heading").textContent).toBe("Subagents9");
   expect(slot.getByRole("list").getAttribute("data-limit")).toBe("4");
   const rows = slot.getAllByTestId("bb-thread-context-card-row");

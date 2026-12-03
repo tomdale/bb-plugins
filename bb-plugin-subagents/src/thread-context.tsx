@@ -87,10 +87,21 @@ export function SubagentsCardSection({ threadId }: ExperimentalThreadContextCard
     <InfoSection
       label="Subagents"
       count={orderedRuns.length}
-      accessory={summary || undefined}
+      accessory={summary ? (
+        <span className="ml-2 min-w-0 truncate text-xs leading-5 font-normal text-subtle-foreground tabular-nums">
+          {summary}
+        </span>
+      ) : undefined}
       trailing={(
-        <Button type="button" variant="ghost" size="icon" className="size-6" aria-label="Open Subagents" onClick={() => open(null)}>
-          <Icon name="PanelRight" aria-hidden />
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="-mr-1.5 h-5 shrink-0 px-1.5 leading-5 font-normal text-subtle-foreground max-md:pointer-coarse:-my-2 max-md:pointer-coarse:h-9"
+          aria-label="Open Subagents"
+          onClick={() => open(null)}
+        >
+          Open
         </Button>
       )}
     >
