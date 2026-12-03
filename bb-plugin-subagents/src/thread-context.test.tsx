@@ -56,6 +56,10 @@ it("hides the empty card, then lists working, queued and newest settled runs wit
   expect(openButton.className).toContain("-my-0.5");
   expect(openButton.className).toContain("size-6");
   expect(openButton.querySelector('[data-icon="ExternalLink"]')).toBeTruthy();
+  fireEvent.keyDown(document, { key: "Tab" });
+  fireEvent.focus(openButton);
+  expect((await slot.findByRole("tooltip")).textContent).toBe("Open Subagents");
+  fireEvent.blur(openButton);
   expect(slot.getByRole("heading").textContent).toBe("Subagents9");
   expect(slot.getByRole("list").getAttribute("data-limit")).toBe("4");
   const rows = slot.getAllByTestId("bb-thread-context-card-row");

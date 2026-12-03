@@ -11,6 +11,7 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import { Button } from "../components/ui/button.js";
 import type { Run } from "./contracts.ts";
+import { Hint } from "./hint.tsx";
 import { useRuns } from "./hooks.ts";
 import { useOpenSubagents } from "./run-selection.ts";
 import {
@@ -93,16 +94,18 @@ export function SubagentsCardSection({ threadId }: ExperimentalThreadContextCard
         </span>
       ) : undefined}
       trailing={(
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className="-mr-1 -my-0.5 size-6 shrink-0 text-muted-foreground [&_[data-icon-root]]:size-3.5 max-md:pointer-coarse:-my-2 max-md:pointer-coarse:size-9"
-          aria-label="Open Subagents"
-          onClick={() => open(null)}
-        >
-          <Icon name="ExternalLink" aria-hidden />
-        </Button>
+        <Hint label="Open Subagents">
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="-mr-1 -my-0.5 size-6 shrink-0 text-muted-foreground [&_[data-icon-root]]:size-3.5 max-md:pointer-coarse:-my-2 max-md:pointer-coarse:size-9"
+            aria-label="Open Subagents"
+            onClick={() => open(null)}
+          >
+            <Icon name="ExternalLink" aria-hidden />
+          </Button>
+        </Hint>
       )}
     >
       <InfoList
