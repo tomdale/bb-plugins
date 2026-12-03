@@ -96,12 +96,12 @@ export function SubagentsCardSection({ threadId }: ExperimentalThreadContextCard
         <Button
           type="button"
           variant="ghost"
-          size="sm"
-          className="-mr-1.5 -my-0.5 h-6 shrink-0 px-1.5 leading-5 font-normal text-muted-foreground max-md:pointer-coarse:-my-2 max-md:pointer-coarse:h-9"
+          size="icon"
+          className="-mr-1 -my-0.5 size-6 shrink-0 text-muted-foreground [&_[data-icon-root]]:size-3.5 max-md:pointer-coarse:-my-2 max-md:pointer-coarse:size-9"
           aria-label="Open Subagents"
           onClick={() => open(null)}
         >
-          Open
+          <Icon name="ExternalLink" aria-hidden />
         </Button>
       )}
     >
