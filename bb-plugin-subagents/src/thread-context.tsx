@@ -164,9 +164,11 @@ function ActiveRuns({ threadId, collapseRef, onToggle }: Pick<ExperimentalThread
   return (
     <div className="px-2 pb-1">
       <div className="flex justify-end">
-        <Button ref={collapseRef} type="button" variant="ghost" size="icon" className="size-6" aria-label="Collapse subagents" onClick={onToggle}>
-          <Icon name="ChevronUp" aria-hidden />
-        </Button>
+        <Hint label="Collapse subagents">
+          <Button ref={collapseRef} type="button" variant="ghost" size="icon" className="size-6" aria-label="Collapse subagents" onClick={onToggle}>
+            <Icon name="ChevronUp" aria-hidden />
+          </Button>
+        </Hint>
       </div>
       <ul className="max-h-40 overflow-y-auto" aria-label="Active subagents">
         {orderedRuns.filter(runIsActive).map(run => (

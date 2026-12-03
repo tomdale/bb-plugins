@@ -157,6 +157,10 @@ it("shows the banner only for active runs, wires disclosure refs, and opens an a
   expect(summary.getAttribute("aria-expanded")).toBe("true");
   const collapse = slot.getByRole("button", { name: "Collapse subagents" });
   expect(collapseRef).toHaveBeenCalledWith(collapse);
+  fireEvent.keyDown(document, { key: "Tab" });
+  fireEvent.focus(collapse);
+  expect((await slot.findByRole("tooltip")).textContent).toBe("Collapse subagents");
+  fireEvent.blur(collapse);
   expect(slot.getAllByTestId("bb-thread-context-card-row").map(row => row.textContent)).toEqual([
     expect.stringContaining("Active run"), "Queued run#1",
   ]);
