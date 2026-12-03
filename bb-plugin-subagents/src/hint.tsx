@@ -20,7 +20,12 @@ export function Hint({
     <TooltipProvider delayDuration={300}>
       <Tooltip>
         <TooltipTrigger asChild>{children}</TooltipTrigger>
-        <TooltipContent side={side}>{label}</TooltipContent>
+        <TooltipContent
+          side={side}
+          className="border border-border bg-popover px-2 py-1 text-[11px] leading-4 text-popover-foreground shadow-md"
+        >
+          {label}
+        </TooltipContent>
       </Tooltip>
     </TooltipProvider>
   );
