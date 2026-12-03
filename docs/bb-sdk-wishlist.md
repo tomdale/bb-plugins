@@ -8,6 +8,37 @@ Add an entry when an SDK limit shapes a design. Each entry states the observed
 BB and SDK versions, so later entries can be rechecked against newer releases.
 Set **Status** to _filed_ with a link once a request goes upstream.
 
+## Prevent `experimental_ProviderModelPicker` from firing `onChange` without user input
+
+- **Status:** not filed
+- **Tested on:** BB 0.51.0 / Workstreams pins SDK 0.6.216 (host SDK 0.6.217)
+- **Use case:** Workstreams settings rows mount `experimental_ProviderModelPicker`
+  for six stored model preferences (including direct Vercel AI Gateway defaults
+  that run without invoking Pi's scoped catalog) and persist every `onChange`
+  callback immediately
+- **Limit:** `PluginProviderModelPicker` (`apps/app/src/components/plugin/PluginProviderModelPicker.tsx`)
+  runs a `useEffect` whenever `controller.modelCatalogIsVerified` becomes true
+  and calls `onChange` with `resolveModelCatalogSelection`'s fallback value
+  whenever `value.model` is missing from the provider's live catalog (or when
+  reasoning level or service tier normalizes). Opening Settings on a machine
+  whose Pi catalog omits a stored model replaces that stored preference with
+  Pi's default model (such as `anthropic/claude-fable-5-2` or
+  `vercel-ai-gateway/openai/gpt-6-luna`) without any click, and the trigger
+  displays the substituted model instead of `value.model`
+- **Workaround:** Workstreams' `ModelField` wraps the picker in capture-phase
+  click and keydown handlers so `onChange` saves only after an explicit
+  selection gesture (ignoring trigger clicks and search typing). When an
+  unprompted `onChange` reports a different provider or model, `ModelField`
+  renders the stored model ID beside a **Change** button with explicit **Save**
+  and **Cancel** controls instead of the substituted trigger label. This
+  relies on BB's popover trigger attributes (`aria-haspopup`, `aria-expanded`)
+  and provider tab markup (`[role="group"][aria-label="Providers"]`)
+- **Possible API:** fire `onChange` only from explicit user selections (model
+  click, reasoning or tier change, provider switch), display `value.model`
+  verbatim with an "unlisted" indicator when the catalog does not contain it,
+  and optionally expose an `onValidation` or `onCatalogMismatch` callback for
+  plugins that want to react to unavailable stored values
+
 ## Per-group concurrency limits and queue cancellation
 
 - **Status:** not filed
