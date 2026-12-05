@@ -93,6 +93,14 @@ test("model selection allows escalating from fast triage threads when handing of
   assert.match(spawn, /fast or lightweight triage thread hands off merge, publish, or deep review authority/);
 });
 
+test("spawned successors run in the background and leave the active thread selected", () => {
+  assert.match(spawn, /visible top-level thread in the background/);
+  assert.match(spawn, /omit `--visibility`, `--parent-self`, `--parent-thread`, and `--lifecycle-owner-thread`/);
+  assert.match(spawn, /Leave the user's currently selected thread active by linking the successor as `@thread:<id>` in your reply/);
+  assert.match(spawn, /run `bb thread open <id>` only if the user asks to switch to it/);
+  assert.doesNotMatch(spawn, /`bb thread open <id>` brings it up/);
+});
+
 test("takeover cleanup forbids deleting the running thread's own workspace directory", () => {
   assert.match(takeover, /Never delete this thread's own workspace directory while this thread still needs to run turns there/);
 });

@@ -24,8 +24,9 @@ says what happens to the thread it leaves behind:
   remains or its ownership is unclear, the source thread stays open until the
   user resolves who owns it.
 
-The successor is spawned as a top-level thread at the source thread's provider,
-model, and reasoning level, with a prompt that holds the instruction verbatim,
+The agent spawns the successor in the background as a visible top-level thread
+at the source thread's provider, model, and reasoning level, leaving the user's
+currently selected thread active. Its prompt holds the instruction verbatim,
 the state of the work, and `@thread:<source>` for its transcript. Files the
 successor still reads stay in place.
 

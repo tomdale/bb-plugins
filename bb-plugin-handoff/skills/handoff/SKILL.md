@@ -2,8 +2,9 @@
 name: handoff
 description: >-
   Hand work off between BB threads: from a predecessor thread, spawn a
-  successor in its own Workforest worktree or in this thread's environment and
-  keep or archive this thread; from a successor thread (such as `Continue from
+  background successor in its own Workforest worktree or in this thread's
+  environment while leaving the currently selected thread active, and keep or
+  archive this thread; from a successor thread (such as `Continue from
   @thread:<id>`), inspect the predecessor, move needed thread-storage files,
   and keep or archive the predecessor thread. Use when a message contains
   `$handoff` or `/handoff`, when asked to hand off, to move work into a new
@@ -66,9 +67,9 @@ primary task. Ask the user when the split does not settle it.
 
 ## 2. Spawn the successor
 
-Spawn a top-level thread: no `--parent-self`, no `--parent-thread`, no
-`--lifecycle-owner-thread`. The successor outlives this thread's archive and
-reports to the user.
+Spawn a visible top-level thread in the background: omit `--visibility`,
+`--parent-self`, `--parent-thread`, and `--lifecycle-owner-thread`. The
+successor outlives this thread's archive and reports to the user.
 
 Match this thread's model by default so the successor runs as this one is
 running (when a fast or lightweight triage thread hands off merge, publish, or
@@ -133,8 +134,11 @@ The successor starts with no conversation history, so the prompt carries:
 - the paths and resources it must leave alone
 
 Confirm the successor started: `bb thread show <id>` reports `starting` or
-`active` with the prompt delivered, and `bb thread open <id>` brings it up for
-the user. If the spawn fails, report the failure and keep the work here.
+`active` with the prompt delivered. Leave the user's currently selected thread
+active by linking the successor as `@thread:<id>` in your reply; run
+`bb thread open <id>` only if the user asks to switch to it, because
+`bb thread open` switches the focused pane in BB. If the spawn fails, report
+the failure and keep the work here.
 
 ## 3. Finish this thread's part
 
