@@ -744,4 +744,136 @@ describe("read aloud message action", () => {
     overlay.lifecycle.unmount();
     expect(signal.aborted).toBe(true);
   });
+
+  it("mounts in a visible player host when the message column is hidden and moves on swap", async () => {
+    const audioInstances = stubPlayingSession();
+    const { row, column } = timelineRow("message_1");
+    const overlay = renderSlot(app.appOverlays[0]!, {}, { pluginId: "tts" });
+
+    act(() =>
+      app.messageActions[0]!.run({
+        threadId: "thread_1",
+        message: assistantMessage("Original text."),
+        openPanel: () => false,
+      }),
+    );
+    await waitFor(() => expect(audioInstances).toHaveLength(1));
+    expect(column.querySelector("[data-tts-inline-player]")).not.toBeNull();
+    expect(
+      overlay.queryByRole("region", { name: "Read aloud mini player" }),
+    ).toBeNull();
+
+    // Simulate an enhanced reply arriving: hide the original column and add a player host.
+    const anchor = document.createElement("div");
+    const host = document.createElement("div");
+    host.dataset.ttsPlayerHost = "";
+    anchor.append(host);
+    row.prepend(anchor);
+    column.style.display = "none";
+
+    await waitFor(() =>
+      expect(host.querySelector("[data-tts-inline-player]")).not.toBeNull(),
+    );
+    expect(column.querySelector("[data-tts-inline-player]")).toBeNull();
+    expect(audioInstances[0]?.pause).not.toHaveBeenCalled();
+    expect(
+      overlay.queryByRole("region", { name: "Read aloud mini player" }),
+    ).toBeNull();
+
+    // Remove the explicit host while column stays hidden -> falls back to the row itself.
+    anchor.remove();
+    await waitFor(() =>
+      expect(
+        row.querySelector(":scope > [data-tts-inline-player]"),
+      ).not.toBeNull(),
+    );
+    expect(
+      overlay.queryByRole("region", { name: "Read aloud mini player" }),
+    ).toBeNull();
+
+    overlay.lifecycle.unmount();
+  });
+
+  it("exposes a window bridge for other plugins to toggle playback and observe state", async () => {
+    const { READ_ALOUD_BRIDGE_EVENT, READ_ALOUD_BRIDGE_KEY } = await import(
+      "./app.js"
+    );
+    const audioInstances = stubPlayingSession();
+    const { row, column } = timelineRow("message_1");
+    column.style.display = "none";
+    const host = document.createElement("div");
+    host.dataset.ttsPlayerHost = "";
+    row.prepend(host);
+
+    const events = vi.fn();
+    window.addEventListener(READ_ALOUD_BRIDGE_EVENT, events);
+    onTestFinished(() =>
+      window.removeEventListener(READ_ALOUD_BRIDGE_EVENT, events),
+    );
+
+    const overlay = renderSlot(app.appOverlays[0]!, {}, { pluginId: "tts" });
+    expect(events).toHaveBeenCalledTimes(1);
+    const bridge = (
+      window as unknown as Record<
+        symbol,
+        {
+          toggle(req: { messageId: string; threadId: string; text: string }): void;
+          stop(): void;
+          getState(): { messageId: string | null; state: string | null };
+          subscribe(
+            fn: (state: { messageId: string | null; state: string | null }) => void,
+          ): () => void;
+        }
+      >
+    )[READ_ALOUD_BRIDGE_KEY];
+    expect(bridge).toBeDefined();
+    expect(bridge!.getState()).toEqual({ messageId: null, state: null });
+
+    const states: Array<{ messageId: string | null; state: string | null }> = [];
+    const unsubscribe = bridge!.subscribe((next) => states.push(next));
+
+    act(() => {
+      bridge!.toggle({
+        messageId: "message_1",
+        threadId: "thread_1",
+        text: "Enhanced brief summary.",
+      });
+    });
+
+    await waitFor(() => expect(audioInstances).toHaveLength(1));
+    await waitFor(() =>
+      expect(bridge!.getState()).toEqual({
+        messageId: "message_1",
+        state: "playing",
+      }),
+    );
+    expect(host.querySelector("[data-tts-inline-player]")).not.toBeNull();
+    const [, init] = vi.mocked(fetch).mock.calls[0]!;
+    expect(JSON.parse(String(init?.body))).toEqual({
+      threadId: "thread_1",
+      text: "Enhanced brief summary.",
+    });
+
+    // Toggling the same message stops playback and notifies subscribers immediately.
+    act(() => {
+      bridge!.toggle({
+        messageId: "message_1",
+        threadId: "thread_1",
+        text: "Enhanced brief summary.",
+      });
+    });
+    await waitFor(() =>
+      expect(bridge!.getState()).toEqual({ messageId: null, state: null }),
+    );
+    expect(audioInstances[0]?.pause).toHaveBeenCalled();
+    expect(states).toContainEqual({ messageId: "message_1", state: "playing" });
+    expect(states.at(-1)).toEqual({ messageId: null, state: null });
+
+    unsubscribe();
+    overlay.lifecycle.unmount();
+    expect(
+      (window as unknown as Record<symbol, unknown>)[READ_ALOUD_BRIDGE_KEY],
+    ).toBeUndefined();
+    expect(events).toHaveBeenCalledTimes(2);
+  });
 });

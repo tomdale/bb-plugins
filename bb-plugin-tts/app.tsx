@@ -1180,11 +1180,55 @@ function MiniPlayer({
   );
 }
 
-function findMessageColumn(messageId: string): HTMLElement | null {
+export const READ_ALOUD_BRIDGE_KEY = Symbol.for("bb.readAloud.v1");
+export const READ_ALOUD_BRIDGE_EVENT = "bb:read-aloud-bridge";
+
+export type ReadAloudBridgeState = {
+  messageId: string | null;
+  state: "loading" | "playing" | "paused" | null;
+};
+
+export type ReadAloudBridgeRequest = {
+  messageId: string;
+  threadId: string;
+  text: string;
+};
+
+export type ReadAloudBridge = {
+  toggle(request: ReadAloudBridgeRequest): void;
+  stop(): void;
+  getState(): ReadAloudBridgeState;
+  subscribe(listener: (state: ReadAloudBridgeState) => void): () => void;
+};
+
+function isElementHidden(element: HTMLElement): boolean {
+  for (
+    let current: HTMLElement | null = element;
+    current;
+    current = current.parentElement
+  ) {
+    if (current.hidden || current.style.display === "none") return true;
+    const style = window.getComputedStyle(current);
+    if (style.display === "none" || style.visibility === "hidden") return true;
+  }
+  return false;
+}
+
+function findPlayerHost(messageId: string): HTMLElement | null {
   const row = Array.from(
     document.querySelectorAll<HTMLElement>("[data-timeline-row-id]"),
   ).find((element) => element.dataset.timelineRowId === messageId);
-  return row?.querySelector<HTMLElement>("[data-message-column]") ?? null;
+  if (!row) return null;
+  const explicit = Array.from(
+    row.querySelectorAll<HTMLElement>("[data-tts-player-host]"),
+  ).find(
+    (host) =>
+      host.closest("[data-timeline-row-id]") === row && !isElementHidden(host),
+  );
+  if (explicit) return explicit;
+  const column = row.querySelector<HTMLElement>("[data-message-column]");
+  if (column && !isElementHidden(column)) return column;
+  return isElementHidden(row) ? null : row;
 }
 
 function ReadAloudAction() {
@@ -1296,12 +1340,12 @@ function ReadAloudAction() {
       }
       const mount = document.createElement("div");
       mount.dataset.ttsInlinePlayer = "";
-      findMessageColumn(message.id)?.append(mount);
+      findPlayerHost(message.id)?.append(mount);
       portalTargetRef.current = mount;
       anchorMessageIdRef.current = message.id;
       setPortalTarget(mount);
       setSessionThreadId(message.threadId);
-      setInlineVisible(mount.isConnected);
+      setInlineVisible(mount.isConnected && !isElementHidden(mount));
       if (text.length === 0) {
         fail("This response has no readable text.");
         return;
@@ -1641,6 +1685,78 @@ function ReadAloudAction() {
     }
   }, []);
 
+  const playRef = useRef(play);
+  playRef.current = play;
+  const stopRef = useRef(stop);
+  stopRef.current = stop;
+  const bridgeStateRef = useRef<ReadAloudBridgeState>({
+    messageId: null,
+    state: null,
+  });
+  const bridgeListenersRef = useRef(
+    new Set<(state: ReadAloudBridgeState) => void>(),
+  );
+
+  useEffect(() => {
+    const next: ReadAloudBridgeState =
+      !closing && active
+        ? { messageId: active.messageId, state: active.state }
+        : { messageId: null, state: null };
+    const previous = bridgeStateRef.current;
+    if (previous.messageId === next.messageId && previous.state === next.state)
+      return;
+    bridgeStateRef.current = next;
+    for (const listener of bridgeListenersRef.current) listener(next);
+  }, [active, closing]);
+
+  useEffect(() => {
+    const bridge: ReadAloudBridge = {
+      toggle(request) {
+        if (
+          typeof request?.messageId !== "string" ||
+          request.messageId.length === 0 ||
+          typeof request.threadId !== "string" ||
+          request.threadId.length === 0 ||
+          typeof request.text !== "string"
+        ) {
+          return;
+        }
+        void playRef.current({
+          id: request.messageId,
+          threadId: request.threadId,
+          role: "assistant",
+          text: request.text,
+          sourceSeqEnd: 0,
+        });
+      },
+      stop() {
+        stopRef.current();
+      },
+      getState() {
+        return bridgeStateRef.current;
+      },
+      subscribe(listener) {
+        bridgeListenersRef.current.add(listener);
+        return () => {
+          bridgeListenersRef.current.delete(listener);
+        };
+      },
+    };
+    const hostWindow = window as unknown as Record<symbol, unknown>;
+    hostWindow[READ_ALOUD_BRIDGE_KEY] = bridge;
+    window.dispatchEvent(new Event(READ_ALOUD_BRIDGE_EVENT));
+    return () => {
+      const idle: ReadAloudBridgeState = { messageId: null, state: null };
+      bridgeStateRef.current = idle;
+      for (const listener of bridgeListenersRef.current) listener(idle);
+      bridgeListenersRef.current.clear();
+      if (hostWindow[READ_ALOUD_BRIDGE_KEY] === bridge) {
+        delete hostWindow[READ_ALOUD_BRIDGE_KEY];
+      }
+      window.dispatchEvent(new Event(READ_ALOUD_BRIDGE_EVENT));
+    };
+  }, []);
+
   useEffect(() => {
     const onPlayRequest = (message: ThreadChatMessageReference) =>
       void play(message);
@@ -1655,9 +1771,13 @@ function ReadAloudAction() {
     if (!mount) return;
     let intersecting = true;
     let frame = 0;
-    const update = () => setInlineVisible(mount.isConnected && intersecting);
+    const update = () =>
+      setInlineVisible(
+        mount.isConnected && !isElementHidden(mount) && intersecting,
+      );
     const reveal = () => {
-      if (!revealPendingRef.current || !mount.isConnected) return;
+      if (!revealPendingRef.current || !mount.isConnected || isElementHidden(mount))
+        return;
       revealPendingRef.current = false;
       mount.scrollIntoView({
         block: "center",
@@ -1667,11 +1787,16 @@ function ReadAloudAction() {
     const reattach = () => {
       frame = 0;
       const messageId = anchorMessageIdRef.current;
-      if (messageId && !mount.isConnected) {
-        const column = findMessageColumn(messageId);
-        if (column) {
-          column.append(mount);
-          if (typeof mount.animate === "function" && !prefersReducedMotion()) {
+      if (messageId) {
+        const host = findPlayerHost(messageId);
+        if (host && mount.parentElement !== host) {
+          const wasConnected = mount.isConnected;
+          host.append(mount);
+          if (
+            !wasConnected &&
+            typeof mount.animate === "function" &&
+            !prefersReducedMotion()
+          ) {
             mount.animate([{ opacity: 0 }, { opacity: 1 }], {
               duration: 260,
               easing: EASE_OUT,
@@ -1685,7 +1810,12 @@ function ReadAloudAction() {
     const mutations = new MutationObserver(() => {
       if (frame === 0) frame = requestAnimationFrame(reattach);
     });
-    mutations.observe(document.body, { childList: true, subtree: true });
+    mutations.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["style", "hidden", "data-tts-player-host"],
+    });
     const visibility =
       typeof IntersectionObserver === "undefined"
         ? null
@@ -1706,7 +1836,7 @@ function ReadAloudAction() {
     const mount = portalTargetRef.current;
     if (!mount || !sessionThreadId) return;
     revealPendingRef.current = true;
-    if (mount.isConnected) {
+    if (mount.isConnected && !isElementHidden(mount)) {
       revealPendingRef.current = false;
       mount.scrollIntoView({
         block: "center",
