@@ -112,7 +112,9 @@ export function SubagentsCardSection({ threadId }: ExperimentalThreadContextCard
         items={orderedRuns}
         getKey={run => run.id}
         limit={4}
-        renderItem={run => <RunRow run={run} position={positions.get(run.id)} onClick={() => open(run.id)} />}
+        renderItem={run => (
+          <RunRow run={run} position={run.queuePosition ?? positions.get(run.id)} onClick={() => open(run.id)} />
+        )}
       />
     </InfoSection>
   );
@@ -172,7 +174,12 @@ function ActiveRuns({ threadId, collapseRef, onToggle }: Pick<ExperimentalThread
       </div>
       <ul className="max-h-40 overflow-y-auto" aria-label="Active subagents">
         {orderedRuns.filter(runIsActive).map(run => (
-          <RunRow key={run.id} run={run} position={positions.get(run.id)} onClick={() => open(run.id)} />
+          <RunRow
+            key={run.id}
+            run={run}
+            position={run.queuePosition ?? positions.get(run.id)}
+            onClick={() => open(run.id)}
+          />
         ))}
       </ul>
     </div>

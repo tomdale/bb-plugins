@@ -15,12 +15,17 @@ export function runIsActive(run: Pick<Run, "status">): boolean {
   return runIsWorking(run) || runIsQueued(run);
 }
 
-/** Priority order for queued runs: deeper work first, then oldest queued. */
+/** Priority order for queued runs: deeper work first, then durable enqueue sequence (or oldest queued for legacy rows). */
 export function compareQueueOrder(
-  a: Pick<Run, "depth" | "queuedAt" | "createdAt" | "id">,
-  b: Pick<Run, "depth" | "queuedAt" | "createdAt" | "id">,
+  a: Pick<Run, "depth" | "queuedAt" | "createdAt" | "id"> & { queueSeq?: number | null },
+  b: Pick<Run, "depth" | "queuedAt" | "createdAt" | "id"> & { queueSeq?: number | null },
 ): number {
   if (a.depth !== b.depth) return b.depth - a.depth;
+  const aSeq = a.queueSeq ?? null;
+  const bSeq = b.queueSeq ?? null;
+  if (aSeq !== null && bSeq !== null && aSeq !== bSeq) return aSeq - bSeq;
+  if (aSeq !== null && bSeq === null) return 1;
+  if (aSeq === null && bSeq !== null) return -1;
   const aAt = a.queuedAt ?? a.createdAt;
   const bAt = b.queuedAt ?? b.createdAt;
   if (aAt !== bAt) return aAt - bAt;
@@ -30,11 +35,15 @@ export function compareQueueOrder(
 
 /** 1-based queue position per queued run within each root thread. */
 export function queuePositions(
-  runs: readonly Pick<Run, "id" | "rootThreadId" | "control" | "status" | "depth" | "queuedAt" | "createdAt">[],
+  runs: readonly (Pick<Run, "id" | "rootThreadId" | "control" | "status" | "depth" | "queuedAt" | "createdAt"> & {
+    queueSeq?: number | null;
+  })[],
 ): Map<string, number> {
   const byRoot = new Map<
     string,
-    Pick<Run, "id" | "rootThreadId" | "control" | "status" | "depth" | "queuedAt" | "createdAt">[]
+    (Pick<Run, "id" | "rootThreadId" | "control" | "status" | "depth" | "queuedAt" | "createdAt"> & {
+      queueSeq?: number | null;
+    })[]
   >();
   for (const run of runs) {
     if (run.control !== "agent" || run.status !== "queued") continue;

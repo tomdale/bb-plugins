@@ -11,7 +11,13 @@ export interface SummarySchedulerDeps {
   readOutput(threadId: string): Promise<string>;
   summarize(run: Run, excerpt: string): Promise<string>;
   /** Applies the summary if the run is still in the state `basis` describes; returns false when stale. */
-  commit(runId: string, basis: Run, fullOutput: string, summary: string): Promise<boolean>;
+  commit(
+    runId: string,
+    basis: Run,
+    fullOutput: string,
+    summary: string,
+    fingerprint: string,
+  ): Promise<boolean>;
   warn(message: string): void;
 }
 
@@ -25,7 +31,7 @@ interface Entry {
   unchangedAt: number;
 }
 
-function outputFingerprint(full: string): string {
+export function outputFingerprint(full: string): string {
   return `${full.length}:${full.slice(-SUMMARY_EXCERPT_LIMIT)}`;
 }
 
@@ -136,10 +142,16 @@ export class SummaryScheduler {
       }
 
       const fingerprint = outputFingerprint(full);
-      const changed =
-        entry.fingerprint !== undefined
-          ? fingerprint !== entry.fingerprint
-          : full.slice(0, OUTPUT_LIMIT) !== basis.output;
+      const knownFingerprint = entry.fingerprint ?? basis.summaryFingerprint ?? undefined;
+      let changed: boolean;
+      if (knownFingerprint !== undefined) {
+        changed = fingerprint !== knownFingerprint;
+      } else if (full.length >= OUTPUT_LIMIT) {
+        // After a reload without a persisted fingerprint, treat over-limit outputs as changed so tail updates are never missed.
+        changed = true;
+      } else {
+        changed = full.slice(0, OUTPUT_LIMIT) !== basis.output;
+      }
 
       if (!changed) {
         entry.fingerprint = fingerprint;
@@ -164,7 +176,7 @@ export class SummaryScheduler {
 
       if (this.disposed || this.entries.get(runId) !== entry) return;
 
-      const committed = await this.deps.commit(runId, basis, full, summary);
+      const committed = await this.deps.commit(runId, basis, full, summary, fingerprint);
       if (committed) {
         entry.fingerprint = fingerprint;
       } else {

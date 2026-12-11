@@ -223,7 +223,7 @@ it("groups queued runs under Active with queue positions and shows queued detail
               status: "queued",
               queuedAt: 300,
               createdAt: 300,
-              pendingResume: { previous: "timed-out", message: "Finish up" },
+              pendingResume: { previous: "timed-out", message: "Finish up", baselineSeq: null, phase: "queued" },
             }),
           ],
         }),
@@ -245,4 +245,54 @@ it("groups queued runs under Active with queue positions and shows queued detail
   expect((await slot.findByRole("button", { name: "Detach subagent" })).hasAttribute("disabled")).toBe(false);
   expect(slot.getByText(/Queued to resume/)).toBeTruthy();
   expect((await slot.findByTestId("bb-thread-chat")).getAttribute("data-thread-id")).toBe("existing-thread");
+});
+
+it("renders accurate terminal no-transcript copy, server queuePosition, and historical previous-attempt error on queued resumes", async () => {
+  const app = await loadPluginApp(() => import("../app.tsx"));
+  const slot = renderSlot(
+    tabComponent(app),
+    { threadId: "origin", environment: null, params: null },
+    {
+      rpc: {
+        list: () => ({
+          runs: [
+            makeRun({
+              id: "killed-queued",
+              title: "Cancelled before start",
+              threadId: null,
+              status: "killed",
+              error: "Cancelled.",
+            }),
+            makeRun({
+              id: "queued-nested",
+              title: "Nested child",
+              threadId: null,
+              status: "queued",
+              queuePosition: 4,
+            }),
+            makeRun({
+              id: "queued-resume-err",
+              title: "Retrying audit",
+              threadId: "existing-thread",
+              status: "queued",
+              error: "Timed out earlier.",
+              pendingResume: { previous: "timed-out", message: "Continue", baselineSeq: null, phase: "queued" },
+            }),
+          ],
+        }),
+      },
+    },
+  );
+  cleanups.push(() => slot.lifecycle.unmount());
+
+  expect((await slot.findByRole("group", { name: "Active subagents" })).textContent).toContain("Queued #4");
+
+  fireEvent.click(await slot.findByRole("button", { name: /Cancelled before start/ }));
+  expect(slot.getByRole("status").textContent).toContain("Stopped before a worker thread started.");
+  expect(slot.getByRole("status").textContent).not.toContain("Starting worker thread");
+
+  fireEvent.click(slot.getByRole("button", { name: "← Subagents" }));
+  fireEvent.click(await slot.findByRole("button", { name: /Retrying audit/ }));
+  expect(slot.queryByRole("alert")).toBeNull();
+  expect(slot.getByText(/Previous attempt: Timed out earlier\./)).toBeTruthy();
 });

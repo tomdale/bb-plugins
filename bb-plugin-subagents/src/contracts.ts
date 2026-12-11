@@ -11,7 +11,7 @@ export const createInput = z.object({
 
 export const settledStatusSchema = z.enum(["completed", "failed", "killed", "timed-out"]);
 
-export const runSchema = z.object({
+const rawRunSchema = z.object({
   id: z.string(),
   ownerThreadId: z.string(),
   rootThreadId: z.string(),
@@ -24,9 +24,17 @@ export const runSchema = z.object({
   reasoningLevel: z.string().nullable().default(null),
   statusSummary: z.string().default(""),
   summaryUpdatedAt: z.number().default(0),
+  /** Fingerprint of the output excerpt last summarized, persisted across reloads. */
+  summaryFingerprint: z.string().nullable().default(null),
+  /** Monotonic counter bumped on every lifecycle state transition to reject stale summary commits. */
+  lifecycleRevision: z.number().default(0),
   createdAt: z.number(),
-  /** When the run last entered the queue; null if it never queued. Sets FIFO order within a depth. */
+  /** When the run last entered the queue; null if it never queued. */
   queuedAt: z.number().nullable().default(null),
+  /** Durable monotonic enqueue sequence allocated inside SQLite for restart-safe FIFO order. */
+  queueSeq: z.number().nullable().default(null),
+  /** Computed dynamically on read (list/status) from the full root queue; not relied on from disk. */
+  queuePosition: z.number().nullable().optional(),
   /** When the run last left the queue and took a working slot. */
   admittedAt: z.number().nullable().default(null),
   deadline: z.number().nullable(),
@@ -58,14 +66,27 @@ export const runSchema = z.object({
     .object({
       previous: settledStatusSchema,
       message: z.string().nullable(),
+      attemptId: z.string().optional(),
+      baselineSeq: z.number().nullable().default(null),
+      phase: z.enum(["queued", "sending"]).default("queued"),
     })
     .nullable()
     .default(null),
-  /** BB queue row holding this worker's latest message while BB has not dispatched it. */
+  /** Recoverable settlement phase while stop/harvest/summarize runs before releasing the slot. */
+  settling: z
+    .object({
+      targetStatus: settledStatusSchema,
+      error: z.string().nullable(),
+    })
+    .nullable()
+    .default(null),
+  /** Exact BB queued-message row ID holding this worker's latest message while BB has not dispatched it. */
   awaitingDispatch: z.string().nullable().default(null),
+  /** Kind of held message tracked by `awaitingDispatch`, so cancellation handles each cleanly. */
+  awaitingDispatchKind: z.enum(["start", "resume", "restatement"]).nullable().default(null),
   spawnAttempts: z.number().default(0),
-  /** Event sequence the current dispatch (spawn or resume) started after; null reads only the latest turn. */
-  sinceSeq: z.number().nullable().default(0),
+  /** Event sequence the current dispatch started after; omitted legacy resumed rows normalize to null (latest turn only). */
+  sinceSeq: z.number().nullable().optional(),
   /** How the delivered output was chosen from the worker's turns. */
   outputCheck: z
     .object({
@@ -92,7 +113,12 @@ export const runSchema = z.object({
   restatementRequested: z.boolean().default(false),
 });
 
-export type Run = z.infer<typeof runSchema>;
+export const runSchema = rawRunSchema.transform(run => ({
+  ...run,
+  sinceSeq: run.sinceSeq === undefined ? (run.resumeCount > 0 ? null : 0) : run.sinceSeq,
+}));
+
+export type Run = z.output<typeof runSchema>;
 
 const target = z.object({ id: z.string().min(1) }).strict();
 

@@ -13,14 +13,18 @@ export interface TurnOperation {
 export interface TurnFacts {
   turnId: string;
   startedSeq: number | null;
+  /** Highest event sequence observed in this turn. */
+  maxSeq: number;
   completion: "completed" | "failed" | "interrupted" | null;
   items: TurnItem[];
   operations: TurnOperation[];
 }
 
 export interface TurnWindow {
-  /** Top-level turns ordered newest first. */
+  /** Confirmed top-level turns ordered by descending `startedSeq` (newest first). */
   turns: TurnFacts[];
+  /** Partial unverified turn at the page cap when `turn/started` was not reached, kept separate from confirmed turns. */
+  partialNewestTurn?: TurnFacts | null;
   /** False when the page cap was reached before reading all turns in the window. */
   exhaustive: boolean;
 }
@@ -45,7 +49,8 @@ function recordFromUnknown(value: unknown): Record<string, unknown> {
 /**
  * Reads up to `MAX_TURNS` recent top-level turns for `threadId` after `sinceSeq`
  * using paginated descending event queries, skipping delta noise and delegated
- * sub-agent items (`parentToolCallId`).
+ * sub-agent items (`parentToolCallId`), and ordering confirmed turns strictly by
+ * descending `startedSeq`.
  */
 export async function readRecentTurns(
   sdk: BbPluginApi["sdk"],
@@ -54,17 +59,18 @@ export async function readRecentTurns(
 ): Promise<TurnWindow> {
   const maxTurns = sinceSeq === null ? 1 : MAX_TURNS;
   const byTurn = new Map<string, TurnFacts>();
-  const turnOrder: string[] = [];
+  const nestedTurnIds = new Set<string>();
   let topLevelStarted = 0;
   let beforeSeq: string | undefined;
   let exhaustive = true;
 
-  const ensureTurn = (turnId: string): TurnFacts => {
+  const ensureTurn = (turnId: string, seq: number): TurnFacts => {
     let entry = byTurn.get(turnId);
     if (!entry) {
-      entry = { turnId, startedSeq: null, completion: null, items: [], operations: [] };
+      entry = { turnId, startedSeq: null, maxSeq: seq, completion: null, items: [], operations: [] };
       byTurn.set(turnId, entry);
-      turnOrder.push(turnId);
+    } else if (seq > entry.maxSeq) {
+      entry.maxSeq = seq;
     }
     return entry;
   };
@@ -85,8 +91,11 @@ export async function readRecentTurns(
       const turnId = row.scope.turnId;
       if (row.type === "turn/started") {
         const data = recordFromUnknown(row.data);
-        if (data.parentToolCallId) continue;
-        const turn = ensureTurn(turnId);
+        if (data.parentToolCallId) {
+          nestedTurnIds.add(turnId);
+          continue;
+        }
+        const turn = ensureTurn(turnId, row.seq);
         if (turn.startedSeq === null) {
           turn.startedSeq = row.seq;
           topLevelStarted++;
@@ -98,7 +107,7 @@ export async function readRecentTurns(
         const data = recordFromUnknown(row.data);
         const status = data.status;
         if (status === "completed" || status === "failed" || status === "interrupted") {
-          const turn = ensureTurn(turnId);
+          const turn = ensureTurn(turnId, row.seq);
           if (turn.completion === null) turn.completion = status;
         }
         continue;
@@ -106,7 +115,7 @@ export async function readRecentTurns(
       if (row.type === "system/operation") {
         const data = recordFromUnknown(row.data);
         if (typeof data.operation === "string" && typeof data.status === "string") {
-          const turn = ensureTurn(turnId);
+          const turn = ensureTurn(turnId, row.seq);
           turn.operations.push({
             operation: data.operation,
             status: data.status,
@@ -121,7 +130,7 @@ export async function readRecentTurns(
         if (item.parentToolCallId) continue;
         const type = typeof item.type === "string" ? item.type : "";
         if (!type || IGNORED_ITEM_TYPES.has(type)) continue;
-        const turn = ensureTurn(turnId);
+        const turn = ensureTurn(turnId, row.seq);
         if (type === "agentMessage") {
           const text = typeof item.text === "string" ? item.text : "";
           turn.items.push({ seq: row.seq, kind: "message", text });
@@ -139,15 +148,32 @@ export async function readRecentTurns(
     if (page === MAX_PAGES - 1) exhaustive = false;
   }
 
-  const turns: TurnFacts[] = [];
-  for (let i = 0; i < turnOrder.length; i++) {
-    const turn = byTurn.get(turnOrder[i]!)!;
-    if (turn.startedSeq === null && !(i === 0 && !exhaustive)) continue;
-    turn.items.reverse();
+  const confirmed: TurnFacts[] = [];
+  const unconfirmed: TurnFacts[] = [];
+
+  for (const turn of byTurn.values()) {
+    if (nestedTurnIds.has(turn.turnId)) continue;
+    turn.items.sort((a, b) => a.seq - b.seq);
     turn.operations.reverse();
-    turns.push(turn);
-    if (turns.length >= maxTurns) break;
+    if (turn.startedSeq !== null) {
+      confirmed.push(turn);
+    } else if (!exhaustive && turn.items.length > 0) {
+      unconfirmed.push(turn);
+    }
   }
 
-  return { turns, exhaustive };
+  confirmed.sort((a, b) => b.startedSeq! - a.startedSeq!);
+  const turns = confirmed.slice(0, maxTurns);
+
+  let partialNewestTurn: TurnFacts | null = null;
+  if (!exhaustive && unconfirmed.length > 0) {
+    unconfirmed.sort((a, b) => b.maxSeq - a.maxSeq);
+    const candidate = unconfirmed[0]!;
+    const latestConfirmedSeq = turns[0]?.maxSeq ?? -1;
+    if (candidate.maxSeq > latestConfirmedSeq) {
+      partialNewestTurn = candidate;
+    }
+  }
+
+  return { turns, partialNewestTurn, exhaustive };
 }

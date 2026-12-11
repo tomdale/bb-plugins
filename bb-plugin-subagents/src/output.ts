@@ -1,4 +1,5 @@
 import type { Run } from "./contracts.ts";
+import { declaresComplete } from "./timeout.ts";
 import type { TurnFacts, TurnWindow } from "./transcript.ts";
 
 export const OUTPUT_LIMIT = 32_000;
@@ -25,15 +26,21 @@ const CONTROL_CHAR_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFD]/;
 const LETTER_OR_DIGIT_RE = /[\p{L}\p{N}]/u;
 const LETTER_RE = /\p{L}/gu;
 const LATIN_LETTER_RE = /\p{Script=Latin}/gu;
+const NON_LATIN_TASK_HINT_RE =
+  /\b(?:translat\w*|japanese|chinese|mandarin|cantonese|korean|arabic|russian|cyrillic|kanji|kana|hiragana|katakana|hangul|hebrew|greek|hindi|thai|vietnamese|unicode|utf-?8|non-latin|foreign|localize|i18n|l10n)\b/i;
 
 const STUB_PATTERNS: readonly RegExp[] = [
   /\babove\b(?=\s*(?:[.,;:!)…]|$|\s+(?:the\s+)?(?:recap|card|reply|block|message|summary|report)\b))/i,
   /\b(?:see|in)\s+(?:my|the)\s+(?:previous|prior|preceding|earlier|last)\s+(?:message|reply|response|report)\b/i,
-  /\b(?:already|previously)\s+(?:delivered|posted|provided|given|sent|shared|reported)\b/i,
+  /\b(?:review|report|findings|analysis|summary|audit)\s+(?:was\s+|were\s+|is\s+)?(?:already|previously)\s+(?:delivered|posted|provided|given|sent|shared|reported)\b/i,
+  /\b(?:already|previously)\s+(?:delivered|posted|provided|given|sent|shared|reported)\s+(?:above|earlier|in\s+(?:my|the)\s+(?:previous|prior|earlier)\s+(?:message|reply|response|report))\b/i,
   /\b(?:reply|recap)\s+(?:block|card)\b/i,
 ];
 
-function scriptMismatch(text: string, reference: string): boolean {
+const EXPLICIT_VERDICT_RE = /^\s*(?:[*_`#>]*\s*)?(?:COMPLETE|INCOMPLETE)\b/i;
+
+function scriptMismatch(text: string, reference: string, task: string): boolean {
+  if (NON_LATIN_TASK_HINT_RE.test(task)) return false;
   const letters = text.match(LETTER_RE);
   if (!letters || letters.length === 0) return false;
   const latinCount = text.match(LATIN_LETTER_RE)?.length ?? 0;
@@ -46,7 +53,7 @@ function scriptMismatch(text: string, reference: string): boolean {
   return refLatinCount / refLetters.length >= 0.9;
 }
 
-export function classifyMessage(text: string, reference: string): MessageClass {
+export function classifyMessage(text: string, reference: string, task = reference): MessageClass {
   const trimmed = text.trim();
   if (!trimmed) return "empty";
 
@@ -55,7 +62,7 @@ export function classifyMessage(text: string, reference: string): MessageClass {
       CONTROL_CHAR_RE.test(trimmed) ||
       SPECIAL_TOKEN_RE.test(trimmed) ||
       !LETTER_OR_DIGIT_RE.test(trimmed) ||
-      scriptMismatch(trimmed, reference)
+      scriptMismatch(trimmed, reference, task)
     ) {
       return "garbled";
     }
@@ -68,8 +75,8 @@ export function classifyMessage(text: string, reference: string): MessageClass {
   return "ok";
 }
 
-function isSubstantive(text: string, reference: string): boolean {
-  return text.trim().length >= SUBSTANTIVE_MIN_CHARS && classifyMessage(text, reference) === "ok";
+function isSubstantive(text: string, reference: string, task: string): boolean {
+  return text.trim().length >= SUBSTANTIVE_MIN_CHARS && classifyMessage(text, reference, task) === "ok";
 }
 
 function quoteSnippet(text: string): string {
@@ -90,11 +97,17 @@ function referenceFor(turns: readonly TurnFacts[], task: string, excludeLatestFi
   return parts.join("\n");
 }
 
-function findCombinedCandidate(latest: TurnFacts, finalIndex: number, reference: string): string | null {
+function looksLikeReport(text: string): boolean {
+  return /^:{3,}reply\b|^#{1,3}\s+|\n#{1,3}\s+|\n[-*]\s+/m.test(text);
+}
+
+function findCombinedCandidate(latest: TurnFacts, finalIndex: number, reference: string, task: string): string | null {
   const finalItem = latest.items[finalIndex];
   if (!finalItem || finalItem.kind !== "message") return null;
   const finalTrimmed = finalItem.text.trim();
   if (finalTrimmed.length > COMBINED_FINAL_MAX_CHARS) return null;
+  // Never merge an explicit wind-down verdict with an earlier pre-tool message.
+  if (EXPLICIT_VERDICT_RE.test(finalTrimmed) || declaresComplete(finalTrimmed)) return null;
 
   let sawTool = false;
   for (let i = finalIndex - 1; i >= 0; i--) {
@@ -106,9 +119,10 @@ function findCombinedCandidate(latest: TurnFacts, finalIndex: number, reference:
     if (!sawTool) return null;
     const prevTrimmed = item.text.trim();
     if (
-      isSubstantive(item.text, reference) &&
+      isSubstantive(item.text, reference, task) &&
       prevTrimmed.length >= COMBINED_PREV_MIN_CHARS &&
-      prevTrimmed.length >= COMBINED_MIN_RATIO * Math.max(1, finalTrimmed.length)
+      prevTrimmed.length >= COMBINED_MIN_RATIO * Math.max(1, finalTrimmed.length) &&
+      looksLikeReport(prevTrimmed)
     ) {
       return item.text;
     }
@@ -118,7 +132,13 @@ function findCombinedCandidate(latest: TurnFacts, finalIndex: number, reference:
 }
 
 export function selectOutput(window: TurnWindow, task: string): OutputSelection {
-  const latest = window.turns[0];
+  const effectiveTurns =
+    window.turns.length > 0
+      ? window.turns
+      : window.partialNewestTurn
+        ? [window.partialNewestTurn]
+        : [];
+  const latest = effectiveTurns[0];
   if (!latest) {
     return selectFinalOnly(null, task);
   }
@@ -132,11 +152,11 @@ export function selectOutput(window: TurnWindow, task: string): OutputSelection 
   }
 
   const finalText = finalIndex >= 0 ? (latest.items[finalIndex] as { kind: "message"; text: string }).text : "";
-  const reference = referenceFor(window.turns, task, finalIndex >= 0);
-  const finalClass = classifyMessage(finalText, reference);
+  const reference = referenceFor(effectiveTurns, task, finalIndex >= 0);
+  const finalClass = classifyMessage(finalText, reference, task);
 
   if (finalClass === "ok") {
-    const prev = finalIndex >= 0 ? findCombinedCandidate(latest, finalIndex, reference) : null;
+    const prev = finalIndex >= 0 ? findCombinedCandidate(latest, finalIndex, reference, task) : null;
     if (prev !== null) {
       const combined = `${prev}\n\n${finalText}`;
       return {
@@ -144,7 +164,8 @@ export function selectOutput(window: TurnWindow, task: string): OutputSelection 
         source: "combined",
         final: "ok",
         fromLatestTurn: true,
-        verdictText: combined,
+        // Wind-down verdicts always read the worker's actual final reply, never an earlier pre-tool message.
+        verdictText: finalText,
         warning: null,
       };
     }
@@ -159,8 +180,8 @@ export function selectOutput(window: TurnWindow, task: string): OutputSelection 
   }
 
   const candidates: { text: string; fromLatestTurn: boolean }[] = [];
-  for (let t = 0; t < window.turns.length; t++) {
-    const turn = window.turns[t]!;
+  for (let t = 0; t < effectiveTurns.length; t++) {
+    const turn = effectiveTurns[t]!;
     for (let i = turn.items.length - 1; i >= 0; i--) {
       if (t === 0 && i === finalIndex) continue;
       const item = turn.items[i]!;
@@ -171,9 +192,9 @@ export function selectOutput(window: TurnWindow, task: string): OutputSelection 
   }
 
   const recovered =
-    candidates.find(c => c.fromLatestTurn && isSubstantive(c.text, reference)) ??
-    candidates.find(c => !c.fromLatestTurn && isSubstantive(c.text, reference)) ??
-    candidates.find(c => classifyMessage(c.text, reference) === "ok");
+    candidates.find(c => c.fromLatestTurn && isSubstantive(c.text, reference, task)) ??
+    candidates.find(c => !c.fromLatestTurn && isSubstantive(c.text, reference, task)) ??
+    candidates.find(c => classifyMessage(c.text, reference, task) === "ok");
 
   if (recovered) {
     const warning =
@@ -211,7 +232,7 @@ export function selectOutput(window: TurnWindow, task: string): OutputSelection 
 
 export function selectFinalOnly(text: string | null, task: string): OutputSelection {
   const value = text ?? "";
-  const finalClass = classifyMessage(value, task);
+  const finalClass = classifyMessage(value, task, task);
   if (finalClass === "ok") {
     return {
       text: value,
@@ -238,13 +259,51 @@ export function selectFinalOnly(text: string | null, task: string): OutputSelect
   };
 }
 
+/** Tracks whether Markdown lines leave a backtick or tilde code fence unclosed. */
+function unclosedFenceMarker(text: string): string | null {
+  let open: { char: string; len: number } | null = null;
+  for (const line of text.split("\n")) {
+    const match = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (!match) continue;
+    const seq = match[1]!;
+    if (!open) {
+      open = { char: seq[0]!, len: seq.length };
+    } else if (seq[0] === open.char && seq.length >= open.len && /^\s*(`{3,}|~{3,})\s*$/.test(line)) {
+      open = null;
+    }
+  }
+  return open ? open.char.repeat(open.len) : null;
+}
+
 export function boundOutput(
   text: string,
   limit = OUTPUT_LIMIT,
 ): { text: string; originalLength: number; truncated: boolean } {
   const originalLength = text.length;
+  if (limit <= 0) {
+    return { text: "", originalLength, truncated: originalLength > 0 };
+  }
   if (originalLength <= limit) {
     return { text, originalLength, truncated: false };
+  }
+
+  const shortMarker = "\n…\n";
+  const makeMarker = (omitted: number) =>
+    `\n\n[… ${omitted} characters omitted; the full report is in the worker transcript linked below …]\n\n`;
+
+  const sampleMarker = makeMarker(originalLength);
+  if (limit <= sampleMarker.length + 16) {
+    if (limit <= shortMarker.length + 2) {
+      return { text: text.slice(0, limit), originalLength, truncated: true };
+    }
+    const available = limit - shortMarker.length;
+    const headLen = Math.ceil(available * 0.75);
+    const tailLen = available - headLen;
+    return {
+      text: `${text.slice(0, headLen)}${shortMarker}${tailLen > 0 ? text.slice(-tailLen) : ""}`.slice(0, limit),
+      originalLength,
+      truncated: true,
+    };
   }
 
   const headTarget = Math.floor(limit * 0.75);
@@ -257,10 +316,16 @@ export function boundOutput(
   const nextNewline = text.indexOf("\n", tailFloor);
   const tailStart = nextNewline !== -1 && nextNewline + 1 < originalLength ? nextNewline + 1 : tailFloor;
 
-  const head = text.slice(0, headEnd).trimEnd();
-  const tail = text.slice(tailStart).trimStart();
+  let head = text.slice(0, headEnd).trimEnd();
+  let tail = text.slice(tailStart).trimStart();
+
+  const openFence = unclosedFenceMarker(head);
+  const fenceClose = openFence ? `\n${openFence}` : "";
+  const tailOpen = unclosedFenceMarker(tail);
+  const fenceReopen = openFence && tailOpen ? `${openFence}\n` : "";
+
   const omitted = Math.max(1, originalLength - head.length - tail.length);
-  const marker = `\n\n[… ${omitted} characters omitted; the full report is in the worker transcript linked below …]\n\n`;
+  const marker = `${fenceClose}${makeMarker(omitted)}${fenceReopen}`;
 
   const combined = `${head}${marker}${tail}`;
   if (combined.length <= limit) {
@@ -270,12 +335,17 @@ export function boundOutput(
   const available = Math.max(0, limit - marker.length);
   const clippedHeadLen = Math.min(head.length, Math.floor(available * 0.78));
   const clippedTailLen = Math.max(0, available - clippedHeadLen);
-  const finalHead = head.slice(0, clippedHeadLen).trimEnd();
-  const finalTail = clippedTailLen > 0 ? tail.slice(-clippedTailLen).trimStart() : "";
-  const finalOmitted = Math.max(1, originalLength - finalHead.length - finalTail.length);
-  const finalMarker = `\n\n[… ${finalOmitted} characters omitted; the full report is in the worker transcript linked below …]\n\n`;
+  head = head.slice(0, clippedHeadLen).trimEnd();
+  tail = clippedTailLen > 0 ? tail.slice(-clippedTailLen).trimStart() : "";
+  const finalOpen = unclosedFenceMarker(head);
+  const finalClose = finalOpen ? `\n${finalOpen}` : "";
+  const finalTailOpen = unclosedFenceMarker(tail);
+  const finalReopen = finalOpen && finalTailOpen ? `${finalOpen}\n` : "";
+  const finalOmitted = Math.max(1, originalLength - head.length - tail.length);
+  const finalMarker = `${finalClose}${makeMarker(finalOmitted)}${finalReopen}`;
+  const result = `${head}${finalMarker}${tail}`;
   return {
-    text: `${finalHead}${finalMarker}${finalTail}`,
+    text: result.length <= limit ? result : `${head.slice(0, Math.max(0, limit - shortMarker.length))}${shortMarker}`.slice(0, limit),
     originalLength,
     truncated: true,
   };
@@ -290,7 +360,14 @@ function headerNote(...parts: (string | null | undefined)[]): string {
     .slice(0, 600);
 }
 
-export function completionEnvelope(run: Pick<Run, "id" | "title" | "status" | "error" | "output" | "outputWarning" | "threadId">): string {
+/**
+ * Formats a completion notification whose outer envelope stays compatible with
+ * Workstreams' `subagentEnvelope()` for all terminal statuses (`Full transcript:`
+ * is always the final line, and `run.output === envelope.output`).
+ */
+export function completionEnvelope(
+  run: Pick<Run, "id" | "title" | "status" | "error" | "output" | "outputWarning" | "threadId">,
+): string {
   const warning = run.outputWarning
     ? `Warning: ${run.outputWarning}${
         run.status === "completed"
@@ -298,10 +375,10 @@ export function completionEnvelope(run: Pick<Run, "id" | "title" | "status" | "e
           : ""
       }`
     : null;
-  const note = headerNote(run.error, warning);
-  return `Subagent ${JSON.stringify(run.title)} (${run.id}) ${run.status}. ${note}\n${run.output}\nFull transcript: @thread:${run.threadId}${
+  const resumeHint =
     run.status !== "completed"
-      ? `\nResume it with subagent_resume({ id: ${JSON.stringify(run.id)}, message? }) to continue with its context.`
-      : ""
-  }`;
+      ? `Resume it with subagent_resume({ id: ${JSON.stringify(run.id)}, message? }) to continue with its context.`
+      : null;
+  const note = headerNote(run.error, warning, resumeHint);
+  return `Subagent ${JSON.stringify(run.title)} (${run.id}) ${run.status}. ${note}\n${run.output}\nFull transcript: @thread:${run.threadId}`;
 }

@@ -64,7 +64,7 @@ Set **Status** to _filed_ with a link once a request goes upstream.
   and optionally expose an `onValidation` or `onCatalogMismatch` callback for
   plugins that want to react to unavailable stored values
 
-## Per-group concurrency limits and queue cancellation
+## Per-group concurrency limits
 
 - **Status:** not filed
 - **Tested on:** BB 0.49.0 / Subagents builds against SDK 0.6.99
@@ -72,14 +72,15 @@ Set **Status** to _filed_ with a link once a request goes upstream.
   agents fan out 6–12 runs without hitting cap errors
 - **Limit:** BB's built-in `concurrency-limit` plugin covers only global and
   per-host scopes. `bb.experimental_hooks.on("message.dispatch")` is
-  experimental, runs under a single server-wide lock, releases plugin holds
-  while a plugin is reloading, and exposes no API to cancel a single held row
+  experimental, runs under a single server-wide lock, and releases plugin holds
+  while a plugin is reloading (while `threads.queuedMessages.delete` cancels a
+  single queued row, core has no durable per-group admission limit)
 - **Workaround:** Subagents stores queued runs in its own SQLite table, drains
   them synchronously inside a transaction when working slots open, and defers
   each run's timeout clock until BB starts its turn
-- **Possible API:** `threads.spawn({ concurrencyGroup: { key, limit } })` plus
-  `threads.queue.delete({ queuedMessageId })`, letting core manage group
-  queuing with native queue cards and reload durability
+- **Possible API:** `threads.spawn({ concurrencyGroup: { key, limit } })`,
+  letting core manage per-group queuing with native queue cards and reload
+  durability
 
 ## Turn-scoped assistant output and turn-end continuation signal
 

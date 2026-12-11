@@ -148,7 +148,7 @@ function RunTree({
 }) {
   const { run, children } = node;
   const active = runIsActive(run);
-  const position = positions.get(run.id);
+  const position = run.queuePosition ?? positions.get(run.id);
   const note = run.status === "queued" && position ? `Queued #${position}` : runStateNote(run);
   const age = relativeAge(run.createdAt);
   const statusText = run.status === "queued" && position ? `Queued #${position}` : runStatusLabel(run);
@@ -408,14 +408,22 @@ function SubagentsThreadPanel({ threadId, environment }: ExperimentalThreadTabPr
                 ))}
               </div>
             )}
-            {selected.error && (
-              <div
-                role="alert"
-                className="rounded border border-destructive/40 bg-destructive/10 px-2 py-1 text-xs leading-4 text-destructive"
-              >
-                {selected.error}
-              </div>
-            )}
+            {selected.error &&
+              (selected.status === "queued" && selected.pendingResume ? (
+                <div
+                  role="status"
+                  className="rounded border border-border bg-muted/50 px-2 py-1 text-xs leading-4 text-muted-foreground"
+                >
+                  Previous attempt: {selected.error}
+                </div>
+              ) : (
+                <div
+                  role="alert"
+                  className="rounded border border-destructive/40 bg-destructive/10 px-2 py-1 text-xs leading-4 text-destructive"
+                >
+                  {selected.error}
+                </div>
+              ))}
             {selected.outputWarning && (
               <div
                 role="status"
@@ -439,7 +447,13 @@ function SubagentsThreadPanel({ threadId, environment }: ExperimentalThreadTabPr
             >
               {selected.status === "queued"
                 ? "Queued. It starts when a running subagent in this thread finishes; its time limit starts then."
-                : "Starting worker thread…"}
+                : selected.status === "starting"
+                  ? "Starting worker thread…"
+                  : selected.status === "killed"
+                    ? "Stopped before a worker thread started."
+                    : selected.status === "failed"
+                      ? "Failed before a worker thread started."
+                      : "No worker transcript available."}
             </div>
           )}
         </>

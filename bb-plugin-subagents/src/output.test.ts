@@ -2,8 +2,9 @@ import { describe, expect, it } from "vitest";
 import { boundOutput, classifyMessage, completionEnvelope, OUTPUT_LIMIT, selectFinalOnly, selectOutput } from "./output.ts";
 import type { TurnFacts, TurnWindow } from "./transcript.ts";
 
-function makeTurn(turnId: string, items: TurnFacts["items"]): TurnFacts {
-  return { turnId, startedSeq: 1, completion: "completed", items, operations: [] };
+function makeTurn(turnId: string, items: TurnFacts["items"], startedSeq = 1): TurnFacts {
+  const maxSeq = items.reduce((max, item) => Math.max(max, item.seq), startedSeq);
+  return { turnId, startedSeq, maxSeq, completion: "completed", items, operations: [] };
 }
 
 describe("classifyMessage", () => {
@@ -30,9 +31,11 @@ describe("classifyMessage", () => {
     expect(classifyMessage("ok\uFFFD", englishTask)).toBe("garbled");
   });
 
-  it("keeps legitimate short English replies and matching non-Latin tasks as ok", () => {
+  it("keeps legitimate short English replies, translation tasks, and non-report phrases as ok", () => {
     expect(classifyMessage("Coverage is above 90%.", englishTask)).toBe("ok");
     expect(classifyMessage("Done.", englishTask)).toBe("ok");
+    expect(classifyMessage("The retry was already sent.", englishTask)).toBe("ok");
+    expect(classifyMessage("東京", "Translate Tokyo to Japanese", "Translate Tokyo to Japanese")).toBe("ok");
     expect(classifyMessage("已完成所有路由的安全审查。", "请审查所有路由的权限检查并给出中文结论。")).toBe("ok");
   });
 });
@@ -131,8 +134,8 @@ describe("selectOutput", () => {
     expect(selected.verdictText).toBe("揿");
   });
 
-  it("applies the combined structural guard only when an earlier long report precedes trailing tools and a short closing message", () => {
-    const longReport = "Finding details covering CSRF validation across endpoints. ".repeat(35);
+  it("applies the combined structural guard only when a structured report precedes trailing tools and a short closing note, keeping verdictText on the final reply", () => {
+    const longReport = `# CSRF audit\n\n${"- Finding details covering CSRF validation across endpoints.\n".repeat(35)}`;
     const shortNote = "No files were modified during this audit.";
     const combined = selectOutput(
       {
@@ -149,6 +152,41 @@ describe("selectOutput", () => {
     );
     expect(combined.source).toBe("combined");
     expect(combined.text).toBe(`${longReport}\n\n${shortNote}`);
+    expect(combined.verdictText).toBe(shortNote);
+
+    // Explicit wind-down verdict in the final reply is never overridden by an earlier pre-tool message
+    const completePre = `COMPLETE\n# Draft\n${"- Detail line.\n".repeat(130)}`;
+    const incompleteFinal = selectOutput(
+      {
+        turns: [
+          makeTurn("t1", [
+            { seq: 2, kind: "message", text: completePre },
+            { seq: 3, kind: "tool", name: "bash" },
+            { seq: 4, kind: "message", text: "INCOMPLETE\nTwo tests still fail." },
+          ]),
+        ],
+        exhaustive: true,
+      },
+      task,
+    );
+    expect(incompleteFinal.source).toBe("final");
+    expect(incompleteFinal.verdictText).toBe("INCOMPLETE\nTwo tests still fail.");
+
+    const completeFinal = selectOutput(
+      {
+        turns: [
+          makeTurn("t1", [
+            { seq: 2, kind: "message", text: longReport },
+            { seq: 3, kind: "tool", name: "bash" },
+            { seq: 4, kind: "message", text: "COMPLETE\nAll checks finished." },
+          ]),
+        ],
+        exhaustive: true,
+      },
+      task,
+    );
+    expect(completeFinal.source).toBe("final");
+    expect(completeFinal.verdictText).toBe("COMPLETE\nAll checks finished.");
 
     const planning = "I will read the sidebar files and run tests first.";
     const notCombined = selectOutput(
@@ -197,26 +235,50 @@ describe("boundOutput and completionEnvelope", () => {
     expect(bounded.text).toContain("characters omitted; the full report is in the worker transcript linked below");
   });
 
-  it("collapses header error and warning onto one line so Workstreams envelope parsing matches run.output exactly", () => {
-    const run = {
-      id: "14403e24-4f00-4c52-bb19-2f23e98aa6a4",
-      title: "Review sidebar",
-      status: "completed" as const,
-      error: "First line\nSecond line",
-      output: ":::reply\nAll good.\n:::",
-      outputWarning: 'The worker\'s final message was garbled ("揿"); delivered its last substantive message instead.',
-      threadId: "thr_abc123",
-    };
-    const envelope = completionEnvelope(run);
-    const headerMatch = /^Subagent ("(?:[^"\\]|\\.)*") \(([0-9a-f-]{36})\) (completed|failed|killed|timed-out)\./.exec(
-      envelope,
-    );
-    const footerMatch = /\nFull transcript: @thread:(thr_[a-z0-9]+)$/.exec(envelope.trimEnd());
-    expect(headerMatch).toBeTruthy();
-    expect(footerMatch).toBeTruthy();
-    const firstNewline = envelope.indexOf("\n", headerMatch![0].length);
-    const parsedOutput = envelope.slice(firstNewline + 1, footerMatch!.index);
-    expect(parsedOutput).toBe(run.output);
-    expect(envelope.slice(headerMatch![0].length, firstNewline)).toContain("Warning:");
+  it("enforces small limits, no-newline text, and closes unclosed code fences before the omission marker", () => {
+    const tiny = boundOutput("x".repeat(1000), 20);
+    expect(tiny.truncated).toBe(true);
+    expect(tiny.text.length).toBeLessThanOrEqual(20);
+
+    const zero = boundOutput("hello", 0);
+    expect(zero).toEqual({ text: "", originalLength: 5, truncated: true });
+
+    const fenced = `# Report\n\`\`\`ts\n${"const x = 1;\n".repeat(3000)}\`\`\`\nDone.`;
+    const bounded = boundOutput(fenced);
+    expect(bounded.truncated).toBe(true);
+    expect(bounded.text.length).toBeLessThanOrEqual(OUTPUT_LIMIT);
+    const beforeMarker = bounded.text.split("[… ")[0]!;
+    const fenceLines = beforeMarker.split("\n").filter(line => /^```/.test(line.trim()));
+    expect(fenceLines.length % 2).toBe(0);
+  });
+
+  it("keeps Workstreams envelope parsing exact for all four terminal statuses", () => {
+    const headerRe = /^Subagent ("(?:[^"\\]|\\.)*") \(([0-9a-f-]{36})\) (completed|failed|killed|timed-out)\./;
+    const footerRe = /\nFull transcript: @thread:(thr_[a-z0-9]+)$/;
+    for (const status of ["completed", "failed", "killed", "timed-out"] as const) {
+      const run = {
+        id: "14403e24-4f00-4c52-bb19-2f23e98aa6a4",
+        title: "Review sidebar",
+        status,
+        error: status === "completed" ? null : "First line\nSecond line",
+        output: ":::reply\nAll good.\n:::",
+        outputWarning:
+          status === "completed"
+            ? 'The worker\'s final message was garbled ("揿"); delivered its last substantive message instead.'
+            : null,
+        threadId: "thr_abc123",
+      };
+      const envelope = completionEnvelope(run);
+      const headerMatch = headerRe.exec(envelope);
+      const footerMatch = footerRe.exec(envelope.trimEnd());
+      expect(headerMatch, `header for ${status}`).toBeTruthy();
+      expect(footerMatch, `footer for ${status}`).toBeTruthy();
+      const firstNewline = envelope.indexOf("\n", headerMatch![0].length);
+      const parsedOutput = envelope.slice(firstNewline + 1, footerMatch!.index);
+      expect(parsedOutput).toBe(run.output);
+      if (status !== "completed") {
+        expect(envelope.slice(headerMatch![0].length, firstNewline)).toContain("subagent_resume");
+      }
+    }
   });
 });

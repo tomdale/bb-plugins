@@ -16,8 +16,11 @@ function makeRun(overrides: Partial<Run> = {}): Run {
     reasoningLevel: "high",
     statusSummary: "Audit endpoints.",
     summaryUpdatedAt: 1,
+    summaryFingerprint: null,
+    lifecycleRevision: 0,
     createdAt: 1,
     queuedAt: null,
+    queueSeq: null,
     admittedAt: 1,
     deadline: null,
     timeoutMs: null,
@@ -32,7 +35,9 @@ function makeRun(overrides: Partial<Run> = {}): Run {
     cleanupPending: false,
     launch: null,
     pendingResume: null,
+    settling: null,
     awaitingDispatch: null,
+    awaitingDispatchKind: null,
     spawnAttempts: 0,
     sinceSeq: 0,
     outputCheck: null,
@@ -221,5 +226,51 @@ describe("SummaryScheduler", () => {
     await scheduler.dispose();
     await vi.advanceTimersByTimeAsync(20_000);
     expect(calls).toBe(1);
+  });
+
+  it("treats over-limit output with no persisted fingerprint as changed after reload and respects persisted fingerprint", async () => {
+    const prefix = "a".repeat(33_000);
+    let run = makeRun({ output: prefix.slice(0, 32_000), summaryFingerprint: null });
+    const summarized: string[] = [];
+
+    const scheduler = new SummaryScheduler({
+      minIntervalMs: 1_000,
+      now: () => Date.now(),
+      current: () => run,
+      readOutput: async () => `${prefix}NEW-TAIL`,
+      summarize: async (_r, excerpt) => {
+        summarized.push(excerpt.slice(-8));
+        return `Tail: ${excerpt.slice(-8)}`;
+      },
+      commit: async (_id, _basis, _full, summary, fingerprint) => {
+        run = { ...run, statusSummary: summary, summaryFingerprint: fingerprint };
+        return true;
+      },
+      warn: () => {},
+    });
+
+    scheduler.request("run-1", "worker-1");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(summarized).toEqual(["NEW-TAIL"]);
+    expect(run.summaryFingerprint).toContain("NEW-TAIL");
+    await scheduler.dispose();
+
+    // New scheduler (simulating reload) with the persisted fingerprint sees unchanged output
+    const reloaded = new SummaryScheduler({
+      minIntervalMs: 1_000,
+      now: () => Date.now(),
+      current: () => run,
+      readOutput: async () => `${prefix}NEW-TAIL`,
+      summarize: async (_r, excerpt) => {
+        summarized.push(excerpt.slice(-8));
+        return excerpt;
+      },
+      commit: async () => true,
+      warn: () => {},
+    });
+    reloaded.request("run-1", "worker-1");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(summarized).toEqual(["NEW-TAIL"]);
+    await reloaded.dispose();
   });
 });

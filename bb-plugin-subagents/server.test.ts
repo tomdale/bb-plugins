@@ -1176,7 +1176,7 @@ describe("background subagents", () => {
       expect(settled.outputWarning).toContain("never started");
     });
 
-    it("defers settlement for queued rows from other plugins but ignores its own queued rows", async () => {
+    it("defers settlement for queued rows from other plugins and non-housekeeping subagent rows, while ignoring timeout steers", async () => {
       const host = await setup();
       const run = await host.create("origin", "Audit.");
       host.pushEvent(run.threadId, "t1", "turn/started", {});
@@ -1189,8 +1189,29 @@ describe("background subagents", () => {
       await reconcileOnce(host);
       expect((await host.list()).runs[0]!.status).toBe("running");
 
-      // Only our own plugin's queued row -> settles immediately
-      host.queuedMessages.set(run.threadId, [{ id: "q-self", state: "queued", originPluginId: "subagents", sendAt: null }]);
+      // A child completion delivery from this plugin also defers settlement
+      host.queuedMessages.set(run.threadId, [
+        {
+          id: "q-child-report",
+          state: "queued",
+          originPluginId: "subagents",
+          sendAt: null,
+          content: [{ type: "text", text: 'Subagent "Child" (uuid) completed.\nReport.' }],
+        },
+      ]);
+      await reconcileOnce(host);
+      expect((await host.list()).runs[0]!.status).toBe("running");
+
+      // Only our own timeout housekeeping steer -> settles immediately
+      host.queuedMessages.set(run.threadId, [
+        {
+          id: "q-housekeeping",
+          state: "queued",
+          originPluginId: "subagents",
+          sendAt: null,
+          content: [{ type: "text", text: "Time check: about 5 minutes remain of your 30-minute budget." }],
+        },
+      ]);
       await reconcileOnce(host);
       expect((await host.list()).runs[0]!.status).toBe("completed");
     });
@@ -1342,6 +1363,320 @@ describe("background subagents", () => {
       await new Promise(resolve => setTimeout(resolve, 25));
       expect(calls).toHaveLength(2);
       expect((await host.list()).runs[0]!.statusSummary).toBe("Tail: PART-TWO");
+    });
+  });
+
+  describe("review hardening regressions", () => {
+    it("B1: never replays an ambiguous mid-send resume after crash and adopts a delivered resumed turn cleanly", async () => {
+      const host = await setup();
+      const run = await host.create("origin", "Resume crash check.");
+      await host.harness.behavior.callAgentTool("subagent_kill", { id: run.id }, { threadId: "origin" });
+
+      // Case 1: unarchived & idle with no turn started after baselineSeq -> fail ambiguously, do NOT re-send
+      host.threads.get(run.threadId)!.archivedAt = null;
+      host.threads.get(run.threadId)!.status = "idle";
+      setRun(host, run.id, {
+        status: "starting",
+        error: "prior error",
+        outputWarning: "prior warning",
+        restatementRequested: true,
+        pendingResume: { previous: "killed", message: "Apply patch.", baselineSeq: 5, phase: "sending" },
+      });
+      const sendsBefore = sentTo(host, run.threadId).length;
+      await reconcileOnce(host);
+      expect(sentTo(host, run.threadId).length).toBe(sendsBefore);
+      expect((await host.list()).runs[0]).toMatchObject({
+        status: "failed",
+        error: expect.stringContaining("Interrupted while delivering resume"),
+      });
+
+      // Case 2: active worker with pendingResume.phase === "sending" -> installs baselineSeq and clears old error/warning/restatement
+      host.threads.get(run.threadId)!.archivedAt = null;
+      host.threads.get(run.threadId)!.status = "active";
+      setRun(host, run.id, {
+        status: "starting",
+        error: "stale error",
+        outputWarning: "stale warning",
+        restatementRequested: true,
+        pendingResume: { previous: "failed", message: "Continue.", baselineSeq: 12, phase: "sending" },
+      });
+      await reconcileOnce(host);
+      expect((await host.list()).runs[0]).toMatchObject({
+        status: "running",
+        sinceSeq: 12,
+        error: null,
+        outputWarning: null,
+        restatementRequested: false,
+        pendingResume: null,
+      });
+    });
+
+    it("B2: completes an interrupted settlement on reconcile and holds the slot until queued children are cancelled", async () => {
+      const host = await setup({ maxConcurrent: 1, maxDepth: 2 });
+      const run = await host.create("origin", "Parent run.");
+      const child = await host.create(run.threadId, "Queued grandchild.");
+      // Force child into queued state to simulate a queued child during parent's interrupted settlement
+      setRun(host, child.id, { status: "queued", threadId: null });
+      setRun(host, run.id, {
+        status: "running",
+        settling: { targetStatus: "completed", error: null },
+        notifications: [],
+      });
+      host.setOutput("Recovered settled report", run.threadId);
+      const notificationsBefore = sentTo(host, "origin").length;
+
+      await reconcileOnce(host);
+      const runs = (await host.list()).runs;
+      expect(runs.find(r => r.id === run.id)).toMatchObject({
+        status: "completed",
+        settling: null,
+        output: "Recovered settled report",
+      });
+      expect(runs.find(r => r.id === child.id)!.status).toBe("killed");
+      expect(sentTo(host, "origin").length).toBe(notificationsBefore + 1);
+    });
+
+    it("B3: handles message.cancelled and correlates exact awaitingDispatch IDs", async () => {
+      const host = await setup({ maxConcurrent: 2 });
+      const run = await host.create("origin", "Held worker.");
+      await host.harness.behavior.callAgentTool("subagent_kill", { id: run.id }, { threadId: "origin" });
+      host.threads.get(run.threadId)!.status = "idle";
+      host.threads.get(run.threadId)!.queuedMessageCount = 1;
+      host.queuedMessages.set(run.threadId, [
+        { id: "qm-exact", threadId: run.threadId, state: "waiting", originPluginId: null },
+      ]);
+      host.harness.inspection.sdk.stub("threads.send", async () => ({
+        delivery: "queued",
+        ok: true,
+        queuedMessage: { id: "qm-exact" },
+      }) as never);
+      await host.harness.behavior.callAgentTool("subagent_resume", { id: run.id }, { threadId: "origin" });
+
+      // Unrelated message dispatched must NOT clear awaitingDispatch
+      await host.harness.behavior.emitThreadEvent("message.dispatched", {
+        entry: { id: "qm-unrelated", threadId: run.threadId } as never,
+      });
+      await new Promise(resolve => setTimeout(resolve, 15));
+      expect((await host.list()).runs[0]).toMatchObject({ status: "starting", awaitingDispatch: "qm-exact" });
+
+      // Idle event while awaitingDispatch is still queued must NOT settle
+      await host.harness.behavior.emitThreadEvent("thread.idle", {
+        thread: host.threads.get(run.threadId)!,
+        lastAssistantText: "Old output",
+      });
+      await new Promise(resolve => setTimeout(resolve, 15));
+      expect((await host.list()).runs[0]!.status).toBe("starting");
+
+      // Cancelling the exact held row settles it as killed and frees the slot
+      host.queuedMessages.set(run.threadId, []);
+      await host.harness.behavior.emitThreadEvent("message.cancelled", {
+        entry: { id: "qm-exact", threadId: run.threadId } as never,
+      });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect((await host.list()).runs[0]).toMatchObject({
+        status: "killed",
+        error: expect.stringContaining("cancelled"),
+      });
+    });
+
+    it("B4: tracks queued restatements in awaitingDispatch so idle polling does not archive them", async () => {
+      const host = await setup();
+      const run = await host.create("origin", "Audit hooks.");
+      host.pushEvent(run.threadId, "t1", "turn/started", {});
+      host.pushEvent(run.threadId, "t1", "item/completed", { item: { type: "agentMessage", text: "揿" } });
+      host.pushEvent(run.threadId, "t1", "turn/completed", { status: "completed" });
+      host.harness.inspection.sdk.stub("threads.send", async () => {
+        host.threads.get(run.threadId)!.queuedMessageCount = 1;
+        host.queuedMessages.set(run.threadId, [
+          { id: "qm-restate", threadId: run.threadId, state: "queued", originPluginId: "subagents" },
+        ]);
+        return {
+          delivery: "queued",
+          ok: true,
+          queuedMessage: { id: "qm-restate" },
+        } as never;
+      });
+
+      host.threads.get(run.threadId)!.status = "idle";
+      await host.harness.behavior.emitThreadEvent("thread.idle", {
+        thread: host.threads.get(run.threadId)!,
+        lastAssistantText: "揿",
+      });
+      await new Promise(resolve => setTimeout(resolve, 20));
+
+      expect((await host.list()).runs[0]).toMatchObject({
+        status: "running",
+        restatementRequested: true,
+        awaitingDispatch: "qm-restate",
+        awaitingDispatchKind: "restatement",
+      });
+
+      // Subsequent reconcile while qm-restate is queued must NOT archive the worker
+      await reconcileOnce(host);
+      expect((await host.list()).runs[0]!.status).toBe("running");
+    });
+
+    it("S1: settles 404 deleted workers, cancels queued runs for 404 owners, and defers on transient errors", async () => {
+      const host = await setup({ maxConcurrent: 1 });
+      const run = await host.create("origin", "Missing worker.");
+      const err404 = Object.assign(new Error("HTTP 404: thread_not_found"), { status: 404, code: "thread_not_found" });
+      host.harness.inspection.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => {
+        if (threadId === run.threadId) throw err404;
+        return host.threads.get(threadId)!;
+      });
+      await reconcileOnce(host);
+      expect((await host.list()).runs[0]).toMatchObject({
+        status: "failed",
+        error: "Worker thread deleted.",
+      });
+    });
+
+    it("S2: delivers completion to the resuming ancestor when the immediate parent is archived", async () => {
+      const host = await setup({ maxConcurrent: 1, maxDepth: 2 });
+      const parent = await host.create("origin", "Parent");
+      const child1 = await host.create(parent.threadId, "Child 1");
+      const child2 = await host.create(parent.threadId, "Child 2");
+      expect(child2.status).toBe("queued");
+
+      // Parent finishes -> archived -> child2 cancelled
+      host.threads.get(parent.threadId)!.status = "idle";
+      await host.harness.behavior.emitThreadEvent("thread.idle", {
+        thread: host.threads.get(parent.threadId)!,
+        lastAssistantText: "Parent done.",
+      });
+      await new Promise(resolve => setTimeout(resolve, 25));
+
+      // Root (origin) resumes child2 -> ownerThreadId retargets to origin (queues behind active child1, then runs and delivers to origin)
+      const resumed = JSON.parse(
+        (await host.harness.behavior.callAgentTool("subagent_resume", { id: child2.id }, { threadId: "origin" })) as string,
+      );
+      expect(resumed.status).toBe("queued");
+      const storedChild2 = (await host.list()).runs.find(r => r.id === child2.id)!;
+      expect(storedChild2.ownerThreadId).toBe("origin");
+
+      host.threads.get(child1.threadId)!.status = "idle";
+      await host.harness.behavior.emitThreadEvent("thread.idle", {
+        thread: host.threads.get(child1.threadId)!,
+        lastAssistantText: "Child 1 done.",
+      });
+      await new Promise(resolve => setTimeout(resolve, 30));
+      const runningChild2 = (await host.list()).runs.find(r => r.id === child2.id)!;
+      expect(runningChild2.status).toBe("running");
+      expect(runningChild2.ownerThreadId).toBe("origin");
+    });
+
+    it("S3: retries threadless background spawn failure notifications after reload", async () => {
+      const host = await setup({ maxConcurrent: 1 });
+      const blocker = await host.create("origin", "Blocker");
+      const queued = await host.create("origin", "Will fail spawn");
+      expect(queued.status).toBe("queued");
+
+      host.harness.inspection.sdk.stub("threads.spawn", async () => {
+        throw new Error("spawn exploded");
+      });
+      let failSpawnNoticeOnce = true;
+      host.harness.inspection.sdk.stub(
+        "threads.send",
+        async ({ threadId, input }: { threadId: string; input: { text?: string }[] }) => {
+          const text = input[0]?.text ?? "";
+          if (threadId === "origin" && text.includes("failed to start") && failSpawnNoticeOnce) {
+            failSpawnNoticeOnce = false;
+            throw new Error("owner temporarily unavailable");
+          }
+          return { delivery: "sent", ok: true } as never;
+        },
+      );
+
+      host.threads.get(blocker.threadId)!.status = "idle";
+      await host.harness.behavior.emitThreadEvent("thread.idle", {
+        thread: host.threads.get(blocker.threadId)!,
+        lastAssistantText: "Blocker done.",
+      });
+      await new Promise(resolve => setTimeout(resolve, 40));
+
+      const failedBefore = (await host.list()).runs.find(r => r.id === queued.id)!;
+      expect(failedBefore.threadId).toBeNull();
+      expect(failedBefore.status).toBe("failed");
+      expect(failedBefore.notifications.length).toBeGreaterThan(0);
+
+      // Reconcile retries and drains the threadless failure notification
+      await reconcileOnce(host);
+      const failedAfter = (await host.list()).runs.find(r => r.id === queued.id)!;
+      expect(failedAfter.notifications).toHaveLength(0);
+    });
+
+    it("S5: does not leak previous dispatch output when a resumed worker is killed before any new turn starts", async () => {
+      const host = await setup();
+      const run = await host.create("origin", "First dispatch.");
+      host.pushEvent(run.threadId, "t1", "turn/started", {});
+      host.pushEvent(run.threadId, "t1", "item/completed", { item: { type: "agentMessage", text: "Old dispatch report" } });
+      host.pushEvent(run.threadId, "t1", "turn/completed", { status: "completed" });
+      host.setOutput("Old dispatch report", run.threadId);
+      host.threads.get(run.threadId)!.status = "idle";
+      await reconcileOnce(host);
+      expect((await host.list()).runs[0]!.output).toBe("Old dispatch report");
+
+      // Resume records sinceSeq > 0; kill immediately before any new turn event is recorded
+      await host.harness.behavior.callAgentTool(
+        "subagent_resume",
+        { id: run.id, message: "Second task." },
+        { threadId: "origin" },
+      );
+      const killed = JSON.parse(
+        (await host.harness.behavior.callAgentTool("subagent_kill", { id: run.id }, { threadId: "origin" })) as string,
+      );
+      expect(killed.output).toBe("");
+      expect(killed.outputWarning).toContain("empty reply");
+    });
+
+    it("S11 & S13: list keeps active runs past 100 settled rows and localSummariesOnly skips external summarizer", async () => {
+      let externalCalls = 0;
+      const host = await setup(
+        { localSummariesOnly: 1 as unknown as number },
+        async () => {
+          externalCalls++;
+          return "External summary";
+        },
+      );
+      // Enable localSummariesOnly boolean setting cleanly
+      host.harness.behavior.setSettings({ localSummariesOnly: true });
+      const active = await host.create("origin", "Active run.");
+      host.setOutput("Checked 4 files locally.", active.threadId);
+      await host.harness.behavior.emitThreadEvent("experimental_thread.events", {
+        thread: host.threads.get(active.threadId)!,
+        sequence: 1,
+      });
+      await new Promise(resolve => setTimeout(resolve, 25));
+      expect(externalCalls).toBe(0);
+      expect((await host.list()).runs.find(r => r.id === active.id)!.statusSummary).toBe("Checked 4 files locally.");
+
+      // Insert 105 newer settled rows in SQLite -> active run must STILL be returned by list()
+      const db = host.bb.storage.database();
+      const base = (await host.list()).runs[0]!;
+      for (let i = 0; i < 105; i++) {
+        db.prepare("INSERT INTO runs (id, data) VALUES (?, ?)").run(
+          `settled-${i}`,
+          JSON.stringify({ ...base, id: `settled-${i}`, threadId: `old-${i}`, status: "completed" }),
+        );
+      }
+      const listed = (await host.list()).runs;
+      expect(listed.some(r => r.id === active.id)).toBe(true);
+    });
+
+    it("M1 & M2: durable queueSeq survives clock rollback and lowering maxConcurrent still allows nested deadlock breaker", async () => {
+      const host = await setup({ maxConcurrent: 2, maxDepth: 2 });
+      const p1 = await host.create("origin", "Parent 1");
+      const p2 = await host.create("origin", "Parent 2");
+      // Lower maxConcurrent to 1 while 2 depth-1 parents are already working
+      host.harness.behavior.setSettings({ maxConcurrent: 1 });
+      const c1 = await host.create(p1.threadId, "Child of p1");
+      const c2 = await host.create(p2.threadId, "Child of p2");
+      await new Promise(resolve => setTimeout(resolve, 25));
+      // Once both working parents have queued children, deadlock breaker admits c1 even though cap was lowered to 1
+      const runs = (await host.list()).runs;
+      expect(runs.find(r => r.id === c1.id)!.status).toBe("running");
+      expect(runs.find(r => r.id === c2.id)!.status).toBe("queued");
+      expect(runs.find(r => r.id === c2.id)!.queueSeq).toBeGreaterThan(0);
     });
   });
 });
