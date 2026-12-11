@@ -6,7 +6,7 @@ import {
   experimental_scanPublicSdkOnly,
 } from "@get-bb/plugin-sdk/testing";
 import plugin from "./server.ts";
-import type { Run } from "./src/contracts.ts";
+import type { BatchSummary, Run } from "./src/contracts.ts";
 import type { SubagentsOptions } from "./src/service.ts";
 import type { StatusSummarizer } from "./src/summarizer.ts";
 
@@ -168,7 +168,7 @@ async function setup(
     };
   }
   async function list(threadId = "origin") {
-    return host.harness.behavior.callRpc("list", { threadId }) as Promise<{ runs: Run[] }>;
+    return host.harness.behavior.callRpc("list", { threadId }) as Promise<{ runs: Run[]; batches: BatchSummary[] }>;
   }
   function pushEvent(
     threadId: string,
@@ -739,6 +739,7 @@ describe("background subagents", () => {
     );
     expect(originConfig.tools.map(tool => tool.name)).toEqual([
       "subagent_create",
+      "subagent_batch",
       "subagent_status",
       "subagent_kill",
       "subagent_resume",
@@ -1677,6 +1678,469 @@ describe("background subagents", () => {
       expect(runs.find(r => r.id === c1.id)!.status).toBe("running");
       expect(runs.find(r => r.id === c2.id)!.status).toBe("queued");
       expect(runs.find(r => r.id === c2.id)!.queueSeq).toBeGreaterThan(0);
+    });
+  });
+
+  describe("Tier 2: subagent_batch fan-in", () => {
+    it("creates members atomically, queues overflow, and delivers one combined report with digest once all settle", async () => {
+      const host = await setup({ maxConcurrent: 2 });
+      const created = JSON.parse(
+        (await host.harness.behavior.callAgentTool(
+          "subagent_batch",
+          {
+            title: "PR review panel",
+            tasks: [
+              { title: "Lens 1", task: "Check auth." },
+              { title: "Lens 2", task: "Check SQL." },
+              { title: "Lens 3", task: "Check tests." },
+              { title: "Lens 4", task: "Check docs." },
+            ],
+          },
+          { threadId: "origin", projectId: "project" },
+        )) as string,
+      ) as { batch: string; state: string; runs: { id: string; status: string; threadId: string | null }[] };
+
+      expect(created.state).toBe("open");
+      expect(created.runs.map(r => r.status)).toEqual(["running", "running", "queued", "queued"]);
+      expect(sentTo(host, "origin")).toHaveLength(0);
+
+      // Settle members 1, 2, 3 one by one -> STILL zero notifications to origin
+      for (let i = 0; i < 3; i++) {
+        const run = (await host.list()).runs.find(r => r.id === created.runs[i]!.id)!;
+        expect(run.threadId).toBeTruthy();
+        host.setOutput(`Report from lens ${i + 1}`, run.threadId!);
+        host.threads.get(run.threadId!)!.status = "idle";
+        await host.harness.behavior.emitThreadEvent("thread.idle", {
+          thread: host.threads.get(run.threadId!)!,
+          lastAssistantText: `Report from lens ${i + 1}`,
+        });
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      expect(sentTo(host, "origin")).toHaveLength(0);
+
+      // Inspect batch status mid-flight
+      const midStatus = JSON.parse(
+        (await host.harness.behavior.callAgentTool(
+          "subagent_status",
+          { batch: created.batch },
+          { threadId: "origin" },
+        )) as string,
+      );
+      expect(midStatus.batch.state).toBe("open");
+      expect(midStatus.batch.counts).toMatchObject({ total: 4, completed: 3, working: 1 });
+
+      // Settle member 4 -> delivers EXACTLY ONE combined batch report
+      const run4 = (await host.list()).runs.find(r => r.id === created.runs[3]!.id)!;
+      host.setOutput("Report from lens 4", run4.threadId!);
+      host.threads.get(run4.threadId!)!.status = "idle";
+      await host.harness.behavior.emitThreadEvent("thread.idle", {
+        thread: host.threads.get(run4.threadId!)!,
+        lastAssistantText: "Report from lens 4",
+      });
+      await new Promise(resolve => setTimeout(resolve, 25));
+
+      const messages = sentTo(host, "origin");
+      expect(messages).toHaveLength(1);
+      const report = messages[0]!.input[0]!.text;
+      expect(report).toContain(`Subagent batch "PR review panel" (${created.batch}) settled: 4 completed.`);
+      expect(report).toContain(`[subagent batch ${created.batch} member 1/4]`);
+      expect(report).toContain(`[subagent batch ${created.batch} member 4/4]`);
+      expect(report).toContain("Report from lens 1");
+      expect(report).toContain("Report from lens 4");
+
+      const listed = await host.list();
+      const storedBatch = listed.batches.find(b => b.id === created.batch)!;
+      expect(storedBatch.state).toBe("delivered");
+      expect(storedBatch.envelopeDigest).toMatch(/^[0-9a-f]{64}$/);
+    });
+
+    it("supports subagent_kill({ batch }), detach as terminal, resume while open vs after delivered, and rejects timeout: 0 or invalid member atomically", async () => {
+      const host = await setup({ maxConcurrent: 4 });
+      await expect(
+        host.harness.behavior.callAgentTool(
+          "subagent_batch",
+          {
+            title: "Bad batch",
+            tasks: [
+              { task: "Good task" },
+              { task: "Bad reasoning", model: "claude-haiku-4-5", reasoningLevel: "xhigh" },
+            ],
+          },
+          { threadId: "origin", projectId: "project" },
+        ),
+      ).rejects.toThrow(/not supported/);
+      expect((await host.list()).runs).toHaveLength(0);
+      expect((await host.list()).batches).toHaveLength(0);
+
+      await expect(
+        host.harness.behavior.callAgentTool(
+          "subagent_batch",
+          {
+            title: "Unlimited member",
+            tasks: [{ task: "A", timeout: 0 }, { task: "B" }],
+          },
+          { threadId: "origin", projectId: "project" },
+        ),
+      ).rejects.toThrow(/finite timeout/);
+
+      // Create valid 2-member batch: detach #1 (no separate detach send), resume #2 while open, then kill batch
+      const batchRes = JSON.parse(
+        (await host.harness.behavior.callAgentTool(
+          "subagent_batch",
+          {
+            title: "Mixed outcomes",
+            tasks: [
+              { title: "M1", task: "Task 1" },
+              { title: "M2", task: "Task 2" },
+            ],
+          },
+          { threadId: "origin", projectId: "project" },
+        )) as string,
+      ) as { batch: string; runs: { id: string; threadId: string }[] };
+
+      await host.harness.behavior.callRpc("detach", { id: batchRes.runs[0]!.id });
+      expect(sentTo(host, "origin")).toHaveLength(0);
+
+      await host.harness.behavior.callAgentTool(
+        "subagent_kill",
+        { batch: batchRes.batch, reason: "Cancel batch" },
+        { threadId: "origin" },
+      );
+      expect(sentTo(host, "origin")).toHaveLength(1);
+      expect(sentTo(host, "origin")[0]!.input[0]!.text).toContain("1 killed, 1 detached.");
+
+      // Resuming M2 AFTER batch delivered delivers individually via legacy envelope
+      await host.harness.behavior.callAgentTool(
+        "subagent_resume",
+        { id: batchRes.runs[1]!.id, message: "Finish up" },
+        { threadId: "origin" },
+      );
+      host.threads.get(batchRes.runs[1]!.threadId)!.status = "idle";
+      await host.harness.behavior.emitThreadEvent("thread.idle", {
+        thread: host.threads.get(batchRes.runs[1]!.threadId)!,
+        lastAssistantText: "Post-batch follow-up",
+      });
+      await new Promise(resolve => setTimeout(resolve, 25));
+      expect(sentTo(host, "origin")).toHaveLength(2);
+      expect(sentTo(host, "origin")[1]!.input[0]!.text).toMatch(/^Subagent "M2"/);
+    });
+
+    it("Phase 2: keeps a nested worker alive on thread.idle while its child batch is open and wakes it on delivery", async () => {
+      const host = await setup({ maxConcurrent: 4, maxDepth: 2 });
+      const worker = await host.create("origin", "Coordinator worker");
+      const childBatch = JSON.parse(
+        (await host.harness.behavior.callAgentTool(
+          "subagent_batch",
+          {
+            title: "Nested panel",
+            tasks: [{ task: "Sub 1" }, { task: "Sub 2" }],
+          },
+          { threadId: worker.threadId, projectId: "project" },
+        )) as string,
+      ) as { batch: string; runs: { id: string; threadId: string }[] };
+
+      // Coordinator ends its turn -> stays working with continuation.reason === "batch"
+      host.threads.get(worker.threadId)!.status = "idle";
+      await host.harness.behavior.emitThreadEvent("thread.idle", {
+        thread: host.threads.get(worker.threadId)!,
+        lastAssistantText: "Waiting for nested panel.",
+      });
+      await new Promise(resolve => setTimeout(resolve, 25));
+      expect((await host.list()).runs.find(r => r.id === worker.id)).toMatchObject({
+        status: "running",
+        continuation: { reason: "batch" },
+      });
+      expect(host.harness.inspection.sdk.callsTo("threads.archive").some(c => (c[0] as { threadId: string }).threadId === worker.threadId)).toBe(false);
+
+      // Both child batch members finish -> combined report delivered to coordinator worker thread
+      for (const m of childBatch.runs) {
+        host.threads.get(m.threadId)!.status = "idle";
+        await host.harness.behavior.emitThreadEvent("thread.idle", {
+          thread: host.threads.get(m.threadId)!,
+          lastAssistantText: "Done",
+        });
+      }
+      await new Promise(resolve => setTimeout(resolve, 35));
+      expect(sentTo(host, worker.threadId).some(m => m.input[0]!.text.includes("Subagent batch \"Nested panel\""))).toBe(true);
+    });
+  });
+
+  describe("Tier 2: workspace routing and worktree retention", () => {
+    it("routes directory (reuse existing, unmanaged host, cross-project error) and worktree with stop-without-archive retention and restore", async () => {
+      const host = await setup({ worktreeRetentionHours: 24 });
+      const envs = new Map<string, Record<string, unknown>>([
+        [
+          "environment",
+          {
+            id: "environment",
+            hostId: "host-1",
+            projectId: "project",
+            path: "/repo/main",
+            branchName: "main",
+            isGitRepo: true,
+            status: "ready",
+            lifecycle: { phase: "active" },
+            hostLifecycle: "active",
+          },
+        ],
+        [
+          "env-existing",
+          {
+            id: "env-existing",
+            hostId: "host-1",
+            projectId: "project",
+            path: "/repo/review-existing",
+            branchName: "pr-1",
+            isGitRepo: true,
+            status: "ready",
+            lifecycle: { phase: "active" },
+          },
+        ],
+        [
+          "env-other-project",
+          {
+            id: "env-other-project",
+            hostId: "host-1",
+            projectId: "other-project",
+            path: "/repo/other",
+            branchName: "main",
+            isGitRepo: true,
+            status: "ready",
+            lifecycle: { phase: "active" },
+          },
+        ],
+        [
+          "env-wt-1",
+          {
+            id: "env-wt-1",
+            hostId: "host-1",
+            projectId: "project",
+            path: "/tmp/bb-wt-1",
+            branchName: "bb/wt-1",
+            isGitRepo: true,
+            isWorktree: true,
+            status: "ready",
+            lifecycle: { phase: "active" },
+          },
+        ],
+      ]);
+
+      host.harness.inspection.sdk.stub("environments.get", async ({ environmentId }: { environmentId: string }) => {
+        const env = envs.get(environmentId);
+        if (!env) throw Object.assign(new Error("404 not found"), { status: 404 });
+        return env as never;
+      });
+      host.harness.inspection.sdk.stub(
+        "environments.list",
+        async (args: { projectId?: string; hostId?: string; path?: string }) =>
+          [...envs.values()].filter(
+            e =>
+              (!args.projectId || e.projectId === args.projectId) &&
+              (!args.hostId || e.hostId === args.hostId) &&
+              (!args.path || e.path === args.path),
+          ) as never,
+      );
+      host.harness.inspection.sdk.stub("files.list", async ({ path }: { path: string }) => {
+        if (path === "/missing/dir") throw new Error("ENOENT");
+        return { entries: [] } as never;
+      });
+      host.harness.inspection.sdk.stub("threads.spawn", async (args: Record<string, unknown>) => {
+        const env = args.environment as { type: string; workspace?: { type?: string }; environmentId?: string };
+        const id = `ws-child-${host.threads.size}`;
+        const environmentId =
+          env.type === "reuse"
+            ? env.environmentId!
+            : env.workspace?.type === "managed-worktree"
+              ? "env-wt-1"
+              : "env-unmanaged";
+        const thread = makeThreadResponse({
+          id,
+          projectId: String(args.projectId),
+          environmentId,
+          providerId: String(args.providerId ?? "pi"),
+          status: "active",
+          visibility: "hidden",
+        });
+        host.threads.set(id, thread);
+        return thread;
+      });
+      const restoredCalls: string[] = [];
+      host.harness.inspection.sdk.stub("threads.restoreEnvironment", async ({ threadId }: { threadId: string }) => {
+        restoredCalls.push(threadId);
+        const t = host.threads.get(threadId)!;
+        t.canRestoreEnvironment = false;
+        t.status = "idle";
+        return t;
+      });
+
+      // 1. Existing same-project directory -> reuse env-existing
+      await host.create("origin", "Check existing dir", { directory: "/repo/review-existing" });
+      expect(host.harness.inspection.sdk.callsTo("threads.spawn").at(-1)![0]).toMatchObject({
+        environment: { type: "reuse", environmentId: "env-existing" },
+      });
+
+      // 2. Fresh host directory -> unmanaged host workspace
+      await host.create("origin", "Check fresh dir", { directory: "/repo/fresh-checkout" });
+      expect(host.harness.inspection.sdk.callsTo("threads.spawn").at(-1)![0]).toMatchObject({
+        environment: { type: "host", hostId: "host-1", workspace: { type: "unmanaged", path: "/repo/fresh-checkout" } },
+      });
+
+      // 3. Another project's directory -> rejected
+      await expect(host.create("origin", "Bad dir", { directory: "/repo/other" })).rejects.toThrow(/another project/);
+      await expect(host.create("origin", "Missing dir", { directory: "/missing/dir" })).rejects.toThrow(/Directory not found/);
+      await expect(host.create("origin", "SHA base", { worktree: true, baseBranch: "1db326bd1ee0" })).rejects.toThrow(/branch name/);
+
+      // 4. Worktree run -> managed-worktree cut from parent branch "main", stopped WITHOUT archiving on settle
+      const wt = await host.create("origin", "Isolated probe", { worktree: true });
+      expect(host.harness.inspection.sdk.callsTo("threads.spawn").at(-1)![0]).toMatchObject({
+        environment: {
+          type: "host",
+          hostId: "host-1",
+          workspace: { type: "managed-worktree", baseBranch: { kind: "named", name: "main" } },
+        },
+      });
+      host.threads.get(wt.threadId)!.status = "idle";
+      await host.harness.behavior.emitThreadEvent("thread.idle", {
+        thread: host.threads.get(wt.threadId)!,
+        lastAssistantText: "Probe finished.",
+      });
+      await new Promise(resolve => setTimeout(resolve, 25));
+      expect(host.threads.get(wt.threadId)!.archivedAt).toBeNull();
+      const wtNote = sentTo(host, "origin").at(-1)!.input[0]!.text;
+      expect(wtNote.split("\n")[0]).toContain("Workspace: worktree /tmp/bb-wt-1 (branch bb/wt-1 from main)");
+
+      // 5. Explicit removeWorktree archives and marks releasedAt; resuming after release triggers restoreEnvironment
+      await host.harness.behavior.callAgentTool(
+        "subagent_kill",
+        { id: wt.id, removeWorktree: true },
+        { threadId: "origin" },
+      );
+      expect(host.threads.get(wt.threadId)!.archivedAt).not.toBeNull();
+      expect((await host.list()).runs.find(r => r.id === wt.id)!.workspace.releasedAt).not.toBeNull();
+
+      host.threads.get(wt.threadId)!.canRestoreEnvironment = true;
+      await host.harness.behavior.callAgentTool(
+        "subagent_resume",
+        { id: wt.id, message: "Verify fix" },
+        { threadId: "origin" },
+      );
+      expect(restoredCalls).toEqual([wt.threadId]);
+      // Next reconcile sees restored idle thread and delivers the resume message
+      await reconcileOnce(host);
+      expect((await host.list()).runs.find(r => r.id === wt.id)).toMatchObject({
+        status: "running",
+        outputWarning: expect.stringContaining("Restored worktree"),
+      });
+    });
+  });
+
+  describe("Tier 2: cross-provider and forgiving model routing", () => {
+    it("resolves cross-provider defaults, shorthand models, never-raise permissions, and serviceTier drops", async () => {
+      const host = await setup();
+      host.harness.inspection.sdk.stub("providers.list", async () => [
+        {
+          id: "pi",
+          displayName: "Pi",
+          available: true,
+          capabilities: { permissionModes: ["full"], supportsServiceTier: false },
+          reasoningLevels: [{ id: "high", label: "High" }, { id: "xhigh", label: "Extra High" }],
+        },
+        {
+          id: "codex",
+          displayName: "Codex",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "auto", "full"], supportsServiceTier: true },
+          serviceTiers: [{ id: "default" }, { id: "fast" }],
+        },
+      ] as never);
+      host.harness.inspection.sdk.stub("providers.models", async ({ providerId }: { providerId?: string }) => {
+        if (providerId === "codex") {
+          return {
+            modelLoadError: null,
+            models: [
+              {
+                ...catalogModel("gpt-6.1-sol", ["medium", "high"]),
+                isDefault: true,
+                supportedServiceTiers: ["default", "fast"],
+              },
+              {
+                ...catalogModel("openai/gpt-6.2-sol-fast", ["medium"]),
+                supportedServiceTiers: [],
+              },
+            ],
+            selectedOnlyModels: [],
+          } as never;
+        }
+        return {
+          modelLoadError: null,
+          models: [
+            {
+              ...catalogModel("vercel-ai-gateway/anthropic/claude-opus-5.5", ["low", "high", "xhigh"]),
+              isDefault: true,
+              routeProviderId: "vercel-ai-gateway",
+            },
+          ],
+          selectedOnlyModels: [],
+        } as never;
+      });
+      host.harness.inspection.sdk.stub("threads.defaultExecutionOptions", async () => ({
+        model: "vercel-ai-gateway/anthropic/claude-opus-5.5",
+        reasoningLevel: "high",
+        permissionMode: "full",
+        serviceTier: "fast",
+        source: "client/thread/start",
+      }));
+
+      // 1. Shorthand model + forgiving reasoning label on Pi resolves to canonical route and drops unsupported fast tier
+      const piRun = await host.create("origin", "Audit via shorthand", {
+        model: "claude-opus-5.5",
+        reasoningLevel: "Extra High",
+      });
+      expect(host.harness.inspection.sdk.callsTo("threads.spawn").at(-1)![0]).toMatchObject({
+        providerId: "pi",
+        model: "vercel-ai-gateway/anthropic/claude-opus-5.5",
+        reasoningLevel: "xhigh",
+        serviceTier: undefined,
+      });
+      expect((await host.list()).runs.find(r => r.id === piRun.id)).toMatchObject({
+        requestedModel: "claude-opus-5.5",
+        executionNotes: [expect.stringContaining('Dropped service tier "fast"')],
+      });
+
+      // 2. Cross-provider spawn on Codex picks codex isDefault ("gpt-6.1-sol") and keeps supported fast tier
+      await host.create("origin", "Cross-provider check", { provider: "Codex" });
+      expect(host.harness.inspection.sdk.callsTo("threads.spawn").at(-1)![0]).toMatchObject({
+        providerId: "codex",
+        model: "gpt-6.1-sol",
+        reasoningLevel: "high",
+        serviceTier: "fast",
+      });
+
+      // 3. Codex -fast model drops inherited fast tier cleanly instead of crashing spawn
+      await host.create("origin", "Fast model check", { provider: "codex", model: "gpt-6.2-sol-fast" });
+      expect(host.harness.inspection.sdk.callsTo("threads.spawn").at(-1)![0]).toMatchObject({
+        providerId: "codex",
+        model: "openai/gpt-6.2-sol-fast",
+        serviceTier: undefined,
+      });
+
+      // 4. Never-raise permissions: accept-edits codex owner cannot launch full-only pi worker
+      host.threads.get("origin")!.providerId = "codex";
+      host.harness.inspection.sdk.stub("threads.defaultExecutionOptions", async () => ({
+        model: "gpt-6.1-sol",
+        reasoningLevel: "high",
+        permissionMode: "accept-edits",
+        serviceTier: "default",
+        source: "client/thread/start",
+      }));
+      await expect(host.create("origin", "Should reject escalation", { provider: "pi" })).rejects.toThrow(
+        /never raise permissions/,
+      );
+
+      // 5. Unknown model includes cross-provider hint
+      await expect(host.create("origin", "Wrong provider model", { model: "claude-opus-5.5" })).rejects.toThrow(
+        /pi lists vercel-ai-gateway\/anthropic\/claude-opus-5\.5; pass provider: "pi"/,
+      );
     });
   });
 });

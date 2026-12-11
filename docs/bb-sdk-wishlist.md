@@ -8,6 +8,55 @@ Add an entry when an SDK limit shapes a design. Each entry states the observed
 BB and SDK versions, so later entries can be rechecked against newer releases.
 Set **Status** to _filed_ with a link once a request goes upstream.
 
+## Detach a native tool call without a user form
+
+- **Status:** not filed
+- **Tested on:** BB 0.51.0 / Subagents builds against SDK 0.6.216 (host SDK 0.6.220)
+- **Use case:** Subagents fans out a batch of background workers and delivers
+  one combined report back to the caller without holding the parent turn or
+  concurrency slot open
+- **Limit:** Only `bb.ui.requestInput` detaches a native tool call from its
+  request; non-form tool calls abort on plugin dispose and tie up the parent
+  turn and concurrency slot
+- **Workaround:** `subagent_batch` returns immediately with a durable batch ID,
+  collects settled members in SQLite, and sends one combined report once all
+  members settle
+- **Possible API:** a durable `ctx.experimental_defer({ durableKey })` handle
+  whose result a reloaded plugin can deliver to the calling thread without
+  rendering a composer form
+
+## Resolve and validate spawn execution options without creating a thread
+
+- **Status:** not filed
+- **Tested on:** BB 0.51.0 / Subagents builds against SDK 0.6.216 (host SDK 0.6.220)
+- **Use case:** Subagents validates cross-provider model shorthands,
+  never-raise permission modes, and service tiers before queueing a run
+- **Limit:** BB exposes no dry-run resolver for `threads.spawn` execution
+  options; plugins must duplicate BB's server-side default model, permission
+  ranking, and service-tier compatibility rules
+- **Workaround:** Subagents resolves providers, catalogs, permission modes, and
+  service tiers in `src/execution.ts` before inserting a queued run
+- **Possible API:** `threads.resolveExecutionOptions({ projectId, environmentId, providerId, model, reasoningLevel, permissionMode, serviceTier })`
+  returning the canonical options, adjustments, or validation error
+
+## Worktree base commits, environment retention across archive, and restore events
+
+- **Status:** not filed
+- **Tested on:** BB 0.51.0 / Subagents builds against SDK 0.6.216 (host SDK 0.6.220)
+- **Use case:** Subagents wants to cut a clean-room worktree at an exact commit
+  SHA, preserve it across archive for `subagent_resume`, and send the resume
+  message once BB finishes restoring it
+- **Limit:** `managed-worktree` accepts only a named or default branch (no base
+  commit SHA or dirty-tree snapshot). When a plugin archives the last thread on
+  a worktree, BB tears the worktree down after five minutes, and
+  `threads.restoreEnvironment` returns before BB finishes restoring the
+  workspace with no completion event
+- **Workaround:** Subagents exposes `directory` for pre-built checkouts, stops
+  settled worktree workers without archiving them until retention expires or
+  the original thread archives, and polls restore completion in `reconcile()`
+- **Possible API:** `baseCommit` on `managed-worktree`, `threads.archive({ keepEnvironment })`
+  tied to the lifecycle owner, and an `environment.restored` event
+
 ## Exclude or replace native BB actions in thread menus
 
 - **Status:** not filed

@@ -11,11 +11,14 @@ import { Button } from "../components/ui/button.js";
 import { ScrollArea } from "../components/ui/scroll-area.js";
 import { cn } from "../lib/utils.js";
 import { useRuns } from "./hooks.ts";
+import { Hint } from "./hint.tsx";
 import { consumeRunSelection, usePendingRunSelection } from "./run-selection.ts";
-import type { Run } from "./contracts.ts";
+import type { BatchSummary, Run } from "./contracts.ts";
 import {
   buildRunTrees,
   formatModelDisplayName,
+  groupBatchNodes,
+  panelItemIsActive,
   queuePositions,
   reasoningLevelLabel,
   relativeAge,
@@ -26,6 +29,7 @@ import {
   splitModelLabelTag,
   stripModelBrandPrefix,
   summaryForRun,
+  type PanelTreeItem,
   type RunTreeNode,
 } from "./status.ts";
 
@@ -56,11 +60,12 @@ function useCatalogModelLabels(runs: readonly Run[], environmentId?: string | nu
         const [providerId, selectedModel] = pair.split("\0");
         if (!providerId) return null;
         try {
-          return await executionOptions({
+          const result = await executionOptions({
             providerId,
             ...(environmentId ? { environmentId } : {}),
             ...(selectedModel ? { selectedModel } : {}),
           });
+          return { providerId, result };
         } catch {
           return null;
         }
@@ -68,13 +73,16 @@ function useCatalogModelLabels(runs: readonly Run[], environmentId?: string | nu
     ).then(results => {
       if (!current) return;
       const next = new Map<string, string>();
-      for (const result of results) {
-        if (!result) continue;
+      for (const item of results) {
+        if (!item?.result) continue;
+        const { providerId, result } = item;
         for (const entry of [...(result.models ?? []), ...(result.selectedOnlyModels ?? [])]) {
           if (entry.displayName) {
-            next.set(entry.model, entry.displayName);
+            next.set(`${providerId}\0${entry.model}`, entry.displayName);
             const suffix = entry.model.split("/").pop();
-            if (suffix && !next.has(suffix)) next.set(suffix, entry.displayName);
+            if (suffix && !next.has(`${providerId}\0${suffix}`)) {
+              next.set(`${providerId}\0${suffix}`, entry.displayName);
+            }
           }
         }
       }
@@ -106,8 +114,10 @@ function RunExecutionSummary({
   const provider = providers.find(entry => entry.id === providerId);
   const brandPrefix = provider?.strings?.brandPrefix;
   const catalogName =
-    (run.model ? catalogLabels.get(run.model) ?? catalogLabels.get(run.model.split("/").pop() ?? "") : undefined) ??
-    undefined;
+    (run.model
+      ? catalogLabels.get(`${providerId}\0${run.model}`) ??
+        catalogLabels.get(`${providerId}\0${run.model.split("/").pop() ?? ""}`)
+      : undefined) ?? undefined;
   const modelLabel = catalogName
     ? stripModelBrandPrefix(catalogName, brandPrefix)
     : formatModelDisplayName(run.model, brandPrefix);
@@ -202,12 +212,104 @@ function RunTree({
   );
 }
 
+function basenameOf(path: string): string {
+  const trimmed = path.replace(/[\\/]+$/, "");
+  const parts = trimmed.split(/[\\/]/);
+  return parts[parts.length - 1] || trimmed;
+}
+
+function workspaceDisplay(run: Run): { label: string; fullPath: string | null } | null {
+  const ws = run.workspace;
+  if (!ws || ws.mode === "shared") return null;
+  const fullPath = ws.path ?? ws.requestedPath;
+  if (ws.mode === "directory") {
+    return {
+      label: fullPath ? `Folder · ${basenameOf(fullPath)}` : "Folder",
+      fullPath,
+    };
+  }
+  if (ws.releasedAt !== null) {
+    return { label: "Worktree removed", fullPath };
+  }
+  if (ws.branchName) {
+    return { label: `Worktree · ${ws.branchName}`, fullPath };
+  }
+  return { label: "Worktree · preparing", fullPath };
+}
+
+function batchProgressNote(batch: BatchSummary, nodes: readonly RunTreeNode[]): string {
+  if (batch.state === "ready") return "Report pending";
+  if (batch.state === "delivered") {
+    return batch.deliveredAt ? `Reported ${relativeAge(batch.deliveredAt)} ago` : "Reported";
+  }
+  if (batch.state === "abandoned") return "Abandoned";
+  const settled = nodes.filter(node => !runIsActive(node.run)).length;
+  return `${settled} of ${batch.memberIds.length} settled`;
+}
+
+function PanelItemList({
+  items,
+  providers,
+  catalogLabels,
+  positions,
+  onSelect,
+}: {
+  items: readonly PanelTreeItem[];
+  providers: ProviderDirectory;
+  catalogLabels: CatalogModelLabels;
+  positions: ReadonlyMap<string, number>;
+  onSelect: (id: string) => void;
+}) {
+  return (
+    <>
+      {items.map(item =>
+        item.kind === "run" ? (
+          <RunTree
+            key={item.node.run.id}
+            node={item.node}
+            providers={providers}
+            catalogLabels={catalogLabels}
+            positions={positions}
+            onSelect={onSelect}
+          />
+        ) : (
+          <div
+            key={`batch:${item.batch.id}`}
+            role="group"
+            aria-label={`Batch: ${item.batch.title}`}
+            className="flex flex-col gap-1"
+          >
+            <div className="flex items-center justify-between gap-2 px-2 pt-1 text-xs leading-4 text-muted-foreground">
+              <span className="min-w-0 truncate font-medium text-foreground">{item.batch.title}</span>
+              <span className="shrink-0 tabular-nums">
+                {batchProgressNote(item.batch, item.nodes)} · {relativeAge(item.batch.createdAt)}
+              </span>
+            </div>
+            <div className="ml-[11px] flex flex-col gap-1 border-l border-border pl-2">
+              {item.nodes.map(node => (
+                <RunTree
+                  key={node.run.id}
+                  node={node}
+                  providers={providers}
+                  catalogLabels={catalogLabels}
+                  positions={positions}
+                  onSelect={onSelect}
+                />
+              ))}
+            </div>
+          </div>
+        ),
+      )}
+    </>
+  );
+}
+
 export function SubagentsPanel(props: ExperimentalThreadTabProps) {
   return <SubagentsThreadPanel key={props.threadId} {...props} />;
 }
 
 function SubagentsThreadPanel({ threadId, environment }: ExperimentalThreadTabProps) {
-  const { runs, error, report, rpc, refresh } = useRuns(threadId);
+  const { runs, batches, error, report, rpc, refresh } = useRuns(threadId);
   const pendingSelection = usePendingRunSelection(threadId);
   const { providers } = useProviders();
   const catalogLabels = useCatalogModelLabels(runs, environment?.id);
@@ -228,10 +330,18 @@ function SubagentsThreadPanel({ threadId, environment }: ExperimentalThreadTabPr
     consumeRunSelection(pendingSelection);
   }, [pendingSelection]);
 
-  const { activeTrees, inactiveTrees, parentById, childrenById } = useMemo(
+  const { rootNodes, parentById, childrenById } = useMemo(
     () => buildRunTrees(runs),
     [runs],
   );
+  const batchesById = useMemo(() => new Map(batches.map(batch => [batch.id, batch])), [batches]);
+  const { activeItems, inactiveItems } = useMemo(() => {
+    const grouped = groupBatchNodes(rootNodes, batchesById);
+    return {
+      activeItems: grouped.filter(panelItemIsActive),
+      inactiveItems: grouped.filter(item => !panelItemIsActive(item)),
+    };
+  }, [rootNodes, batchesById]);
   const positions = useMemo(() => queuePositions(runs), [runs]);
 
   const selected = useMemo(
@@ -286,38 +396,32 @@ function SubagentsThreadPanel({ threadId, environment }: ExperimentalThreadTabPr
         ) : (
           <ScrollArea className="min-h-0 flex-1">
             <div className="flex flex-col gap-3.5 p-2">
-              {activeTrees.length > 0 && (
+              {activeItems.length > 0 && (
                 <div role="group" aria-label="Active subagents" className="flex flex-col gap-1">
                   <div className="px-2 pt-0.5 pb-1 text-[11px] leading-3.5 font-medium tracking-[0.06em] text-muted-foreground uppercase">
                     Active
                   </div>
-                  {activeTrees.map(node => (
-                    <RunTree
-                      key={node.run.id}
-                      node={node}
-                      providers={providers}
-                      catalogLabels={catalogLabels}
-                      positions={positions}
-                      onSelect={selectRun}
-                    />
-                  ))}
+                  <PanelItemList
+                    items={activeItems}
+                    providers={providers}
+                    catalogLabels={catalogLabels}
+                    positions={positions}
+                    onSelect={selectRun}
+                  />
                 </div>
               )}
-              {inactiveTrees.length > 0 && (
+              {inactiveItems.length > 0 && (
                 <div role="group" aria-label="Inactive subagents" className="flex flex-col gap-1">
                   <div className="px-2 pt-0.5 pb-1 text-[11px] leading-3.5 font-medium tracking-[0.06em] text-muted-foreground uppercase">
                     Inactive
                   </div>
-                  {inactiveTrees.map(node => (
-                    <RunTree
-                      key={node.run.id}
-                      node={node}
-                      providers={providers}
-                      catalogLabels={catalogLabels}
-                      positions={positions}
-                      onSelect={selectRun}
-                    />
-                  ))}
+                  <PanelItemList
+                    items={inactiveItems}
+                    providers={providers}
+                    catalogLabels={catalogLabels}
+                    positions={positions}
+                    onSelect={selectRun}
+                  />
                 </div>
               )}
             </div>
@@ -387,6 +491,30 @@ function SubagentsThreadPanel({ threadId, environment }: ExperimentalThreadTabPr
               providers={providers}
               catalogLabels={catalogLabels}
             />
+            {(() => {
+              const ws = workspaceDisplay(selected);
+              if (!ws) return null;
+              const node = (
+                <span className="inline-flex max-w-full items-center truncate text-xs leading-4 text-muted-foreground">
+                  {ws.label}
+                </span>
+              );
+              return ws.fullPath ? <Hint label={ws.fullPath}>{node}</Hint> : node;
+            })()}
+            {(selected.launch?.permissionMode || selected.launch?.serviceTier || selected.requestedModel) && (
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] leading-4 text-muted-foreground">
+                {selected.launch?.permissionMode && <span>Permission: {selected.launch.permissionMode}</span>}
+                {selected.launch?.serviceTier && <span>Tier: {selected.launch.serviceTier}</span>}
+                {selected.requestedModel && <span>Requested: {selected.requestedModel}</span>}
+              </div>
+            )}
+            {selected.executionNotes.length > 0 && (
+              <div className="flex flex-col gap-0.5 text-[11px] leading-4 text-muted-foreground">
+                {selected.executionNotes.map((note, idx) => (
+                  <span key={idx}>{note}</span>
+                ))}
+              </div>
+            )}
             {childRuns.length > 0 && (
               <div
                 role="group"

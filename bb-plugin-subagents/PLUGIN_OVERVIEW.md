@@ -1,6 +1,6 @@
 ## Background help, visible when you need it
 
-Give BB agents small tools to create background subagents, check their progress, stop stuck work, and resume workers that ran out of time. Workers share the calling thread's environment and inherit its provider and execution permissions.
+Give BB agents small tools to start background subagents or batches, check their progress, stop stuck work, and resume workers that ran out of time. Workers inherit the calling thread's provider, permissions, and environment by default, or target another enabled provider, an existing host folder, or a fresh BB worktree.
 
 ## Follow the work
 
@@ -16,6 +16,6 @@ Select **Detach subagent** to convert a background worker into a normal interact
 
 ## Native BB execution
 
-This plugin uses hidden BB threads that reuse the original environment; workers consume normal agent runtime and concurrency resources. Excess runs above a thread's active cap queue automatically and start as slots open, with each run's timeout clock starting when its turn begins. Shared files require coordinated edits.
+This plugin uses hidden BB threads that reuse the original environment by default, or start in a target folder or BB-managed worktree; workers consume normal agent runtime and concurrency resources. Excess runs above a thread's active cap queue automatically and start as slots open, with each run's timeout clock starting when its turn begins. Shared environments require coordinated edits.
 
 Inspired by [pi-subagent-in-memory](https://github.com/ross-jill-ws/pi-subagent-in-memory).

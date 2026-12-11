@@ -1,4 +1,4 @@
-import type { Run } from "./contracts.ts";
+import type { BatchSummary, Run } from "./contracts.ts";
 
 /** A run holding an active execution slot. */
 export function runIsWorking(run: Pick<Run, "status">): boolean {
@@ -272,9 +272,53 @@ export interface RunTreeNode {
   children: RunTreeNode[];
 }
 
+export type PanelTreeItem =
+  | { kind: "run"; node: RunTreeNode }
+  | { kind: "batch"; batch: BatchSummary; nodes: RunTreeNode[] };
+
 export function subtreeIsActive(node: RunTreeNode): boolean {
   if (runIsActive(node.run)) return true;
   return node.children.some(subtreeIsActive);
+}
+
+/**
+ * Groups sibling tree nodes that belong to the same `subagent_batch` into a
+ * single `PanelTreeItem` (ordered by `batchIndex`), keeping standalone runs untouched.
+ */
+export function groupBatchNodes(
+  nodes: readonly RunTreeNode[],
+  batchesById: ReadonlyMap<string, BatchSummary>,
+): PanelTreeItem[] {
+  const items: PanelTreeItem[] = [];
+  const grouped = new Map<string, { kind: "batch"; batch: BatchSummary; nodes: RunTreeNode[] }>();
+  for (const node of nodes) {
+    const batchId = node.run.batchId;
+    const batch = batchId ? batchesById.get(batchId) : undefined;
+    if (!batch) {
+      items.push({ kind: "run", node });
+      continue;
+    }
+    let entry = grouped.get(batch.id);
+    if (!entry) {
+      entry = { kind: "batch", batch, nodes: [] };
+      grouped.set(batch.id, entry);
+      items.push(entry);
+    }
+    entry.nodes.push(node);
+  }
+  for (const entry of grouped.values()) {
+    entry.nodes.sort((a, b) => (a.run.batchIndex ?? 0) - (b.run.batchIndex ?? 0));
+  }
+  return items;
+}
+
+export function panelItemIsActive(item: PanelTreeItem): boolean {
+  if (item.kind === "run") return subtreeIsActive(item.node);
+  return (
+    item.batch.state === "ready" ||
+    item.batch.state === "open" ||
+    item.nodes.some(subtreeIsActive)
+  );
 }
 
 /**
@@ -283,6 +327,7 @@ export function subtreeIsActive(node: RunTreeNode): boolean {
  * in the subtree is working or queued) followed by Inactive (all nodes settled).
  */
 export function buildRunTrees(runs: readonly Run[]): {
+  rootNodes: RunTreeNode[];
   activeTrees: RunTreeNode[];
   inactiveTrees: RunTreeNode[];
   parentById: Map<string, Run>;
@@ -323,7 +368,7 @@ export function buildRunTrees(runs: readonly Run[]): {
 
   const activeTrees = rootNodes.filter(subtreeIsActive);
   const inactiveTrees = rootNodes.filter(node => !subtreeIsActive(node));
-  return { activeTrees, inactiveTrees, parentById, childrenById };
+  return { rootNodes, activeTrees, inactiveTrees, parentById, childrenById };
 }
 
 export interface RunSummary {

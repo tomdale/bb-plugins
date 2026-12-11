@@ -1,6 +1,13 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { createInput, resumeInput, rpcContract } from "./src/contracts.ts";
+import {
+  batchInput,
+  createInput,
+  killInput,
+  resumeInput,
+  rpcContract,
+  statusInput,
+} from "./src/contracts.ts";
 import { Subagents, type SubagentsOptions } from "./src/service.ts";
 import type { StatusSummarizer } from "./src/summarizer.ts";
 export { rpcContract } from "./src/contracts.ts";
@@ -28,6 +35,12 @@ export default async function plugin(bb: BbPluginApi, options?: StatusSummarizer
       default: 1800,
       experimental_schema: z.number().int().min(0).max(86400),
     },
+    worktreeRetentionHours: {
+      type: "number",
+      label: "Worktree retention after settling in hours (0 = until original thread archives)",
+      default: 24,
+      experimental_schema: z.number().int().min(0).max(720),
+    },
     localSummariesOnly: {
       type: "boolean",
       label: "Local status summaries only (do not send excerpts to AI Gateway)",
@@ -38,42 +51,85 @@ export default async function plugin(bb: BbPluginApi, options?: StatusSummarizer
   bb.agents.registerTool({
     name: "subagent_create",
     description:
-      'Start a background subagent in this thread\'s existing environment. Returns immediately with a run ID; completion is delivered to this thread. Inherits provider, model, reasoning level and permissions; optional model selects another model of the same provider, and optional reasoningLevel (a level id the model lists, such as low, medium, high or xhigh) overrides the inherited level. Workers share files; coordinate edits. timeout is seconds (default 1800, 0 unlimited); omit unless you can estimate the runtime. Workers get time-check notices as the deadline nears, are asked to wrap up at it, and are stopped only after a grace period (10% of the timeout, 30–600 seconds); settled runs, including timed-out ones, can be continued with subagent_resume. If this original thread already has its maximum number of working subagents, the run is queued: it returns status "queued" with threadId null and starts automatically when one finishes, deeper runs first, then oldest. Its timeout starts when it starts. Create all the subagents you need at once; don\'t batch them yourself. Users can detach a run into a child thread. Parent interruption does not kill its workers.',
+      'Start a background subagent. Returns immediately with a run ID; completion is delivered to this thread. By default the worker uses this thread\'s environment and shares its files; coordinate edits. Optional directory (an absolute path on this thread\'s machine) starts it in that folder instead, reusing BB\'s environment there; worktree: true starts it in a new BB worktree cut from baseBranch (default: this thread\'s current branch) seeing committed work only, and keeps the worktree after settling so it can be resumed until the original thread archives, retention expires, or subagent_kill({ id, removeWorktree: true }). Inherits the calling thread\'s provider, model, reasoning level, service tier and permissions. Optional provider (an id such as codex or pi) starts the worker on another agent provider at its default model unless model is given; permissions are never raised above this thread\'s. model accepts a catalog id, its last path segments, or a display name; reasoningLevel overrides the inherited level. timeout is seconds (default 1800, 0 unlimited); omit unless you can estimate the runtime. Workers get time-check notices as the deadline nears, are asked to wrap up at it, and are stopped only after a grace period (10% of the timeout, 30–600 seconds); settled runs can be continued with subagent_resume. Above the working limit, runs queue (status "queued", threadId null) and start deeper runs first, then oldest; timeout starts when the turn begins. To start several and get one combined report, use subagent_batch. Users can detach a run into a child thread. Parent interruption does not kill its workers.',
     parameters: createInput,
     async execute(input, { threadId }) {
-      const run = await service.create(threadId, input);
+      const { run, warnings } = await service.create(threadId, input);
       const queuePosition = service.queuePositionFor(run);
       return JSON.stringify({
         id: run.id,
         title: run.title,
         status: run.status,
         threadId: run.threadId,
+        providerId: run.providerId,
+        model: run.model,
+        reasoningLevel: run.reasoningLevel,
+        workspace: {
+          mode: run.workspace.mode,
+          path: run.workspace.path ?? run.workspace.requestedPath,
+          branch: run.workspace.branchName,
+          baseBranch: run.workspace.baseBranch,
+        },
         ...(queuePosition !== null ? { queuePosition } : {}),
+        ...(warnings.length > 0 ? { warnings } : {}),
+      });
+    },
+  });
+  bb.agents.registerTool({
+    name: "subagent_batch",
+    description:
+      "Start 2–16 background subagents as one batch and get one combined report in this thread when every member has settled (completed, failed, timed out, killed, or detached). Individual members do not report separately while the batch is open, so end your turn instead of polling. Members queue like subagent_create and inherit optional batch-level provider, model, reasoningLevel, timeout, directory, worktree, and baseBranch defaults. A member you resume before the batch reports rejoins it; one resumed after the batch reported reports on its own. Each member needs a finite timeout (timeout: 0 is rejected). The combined report shares about 96,000 characters across members; subagent_status({ id }) returns a member's full stored output.",
+    parameters: batchInput,
+    async execute(input, { threadId }) {
+      const { batch, runs, warnings } = await service.createBatch(threadId, input);
+      return JSON.stringify({
+        batch: batch.id,
+        title: batch.title,
+        state: batch.state,
+        runs: runs.map(run => {
+          const queuePosition = service.queuePositionFor(run);
+          return {
+            id: run.id,
+            title: run.title,
+            status: run.status,
+            threadId: run.threadId,
+            providerId: run.providerId,
+            model: run.model,
+            reasoningLevel: run.reasoningLevel,
+            ...(queuePosition !== null ? { queuePosition } : {}),
+          };
+        }),
+        ...(warnings.length > 0 ? { warnings } : {}),
       });
     },
   });
   bb.agents.registerTool({
     name: "subagent_status",
     description:
-      "Read a subagent's status and bounded output by run ID, or list up to 100 recent runs owned by this thread and its descendants. Full history is in each worker thread.",
-    parameters: z.object({ id: z.string().optional() }).strict(),
-    execute: ({ id }, { threadId }) => JSON.stringify(service.status(threadId, id)),
+      "Read a subagent's status and bounded output by run ID, inspect a batch by batch ID, or list up to 100 recent runs owned by this thread and its descendants. Full history is in each worker thread.",
+    parameters: statusInput,
+    execute: (input, { threadId }) => JSON.stringify(service.status(threadId, input)),
   });
   bb.agents.registerTool({
     name: "subagent_kill",
     description:
-      "Stop an owned background subagent by run ID and preserve its partial output; subagent_resume can continue it later. Killing a queued run removes it from the queue; a queued resume is cancelled and the run keeps its earlier result. With no ID, list owned runs. Cannot stop a detached session, yourself, peers, or ancestors.",
-    parameters: z.object({ id: z.string().optional(), reason: z.string().max(1000).optional() }).strict(),
-    async execute({ id, reason }, { threadId }) {
-      return JSON.stringify(
-        id ? await service.kill(threadId, id, reason ?? "Stopped by the owning agent.") : service.status(threadId),
-      );
+      "Stop an owned background subagent by run ID (or every unsettled member of a batch by batch ID) and preserve partial output; subagent_resume can continue it later. Killing a queued run removes it from the queue; a queued resume is cancelled and the run keeps its earlier result. Pass removeWorktree: true on a worktree run to release its retained worktree immediately. With no ID or batch, list owned runs. Cannot stop a detached session, yourself, peers, or ancestors.",
+    parameters: killInput,
+    async execute({ id, batch, reason, removeWorktree }, { threadId }) {
+      const stopReason = reason ?? "Stopped by the owning agent.";
+      if (batch) {
+        return JSON.stringify(await service.killBatch(threadId, batch, stopReason, { removeWorktree }));
+      }
+      if (id) {
+        return JSON.stringify(await service.kill(threadId, id, stopReason, { removeWorktree }));
+      }
+      return JSON.stringify(service.status(threadId));
     },
   });
   bb.agents.registerTool({
     name: "subagent_resume",
     description:
-      "Continue a settled subagent you own (completed, failed, timed out, or killed) in its existing session, with a fresh time budget. Optional message steers it with new instructions; without one it continues where it left off. A completed subagent needs a message. At capacity, the resume queues the same way as subagent_create. Completion is delivered to this thread again. Cannot resume working runs, queued runs, detached sessions, or peers' runs.",
+      "Continue a settled subagent you own (completed, failed, timed out, or killed) in its existing session, with a fresh time budget. Optional message steers it with new instructions; without one it continues where it left off. A completed subagent needs a message. At capacity, the resume queues the same way as subagent_create. A member resumed while its batch is still open rejoins the batch; one resumed after delivery reports on its own. Cannot resume working runs, queued runs, detached sessions, or peers' runs.",
     parameters: resumeInput,
     async execute(input, { threadId }) {
       const run = await service.resume(threadId, input);
@@ -95,7 +151,7 @@ export default async function plugin(bb: BbPluginApi, options?: StatusSummarizer
     const isAgentWorker = Boolean(run && run.control === "agent");
     return {
       tools: [
-        ...(!run || run.depth < settingsDepth ? ["subagent_create"] : []),
+        ...(!run || run.depth < settingsDepth ? ["subagent_create", "subagent_batch"] : []),
         "subagent_status",
         "subagent_kill",
         "subagent_resume",

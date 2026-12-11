@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { useRealtime, useRealtimeConnectionState, useRpc } from "@get-bb/plugin-sdk/app";
-import type { rpcContract, Run } from "./contracts.ts";
+import type { BatchSummary, rpcContract, Run } from "./contracts.ts";
 
-type RunsSnapshot = { runs: Run[]; error: string | null };
-type ListRuns = () => Promise<{ runs: Run[] }>;
-const emptySnapshot: RunsSnapshot = { runs: [], error: null };
+type RunsSnapshot = { runs: Run[]; batches: BatchSummary[]; error: string | null };
+type ListRuns = () => Promise<{ runs: Run[]; batches?: BatchSummary[] }>;
+const emptySnapshot: RunsSnapshot = { runs: [], batches: [], error: null };
 const runsByThread = new Map<string, ThreadRuns>();
 
 function errorMessage(cause: unknown): string {
@@ -31,7 +31,8 @@ class ThreadRuns {
       if (this.listeners.size === 0) return;
       this.fetching = true;
       try {
-        this.snapshot = { ...(await list()), error: null };
+        const listed = await list();
+        this.snapshot = { runs: listed.runs, batches: listed.batches ?? [], error: null };
       } catch (cause) {
         this.snapshot = { ...this.snapshot, error: errorMessage(cause) };
       } finally {
@@ -86,5 +87,12 @@ export function useRuns(threadId: string) {
     }
   }, [connection, threadId, refresh]);
 
-  return { runs: snapshot.runs, error: actionError ?? snapshot.error, report, rpc, refresh };
+  return {
+    runs: snapshot.runs,
+    batches: snapshot.batches,
+    error: actionError ?? snapshot.error,
+    report,
+    rpc,
+    refresh,
+  };
 }

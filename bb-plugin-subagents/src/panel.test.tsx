@@ -223,7 +223,7 @@ it("groups queued runs under Active with queue positions and shows queued detail
               status: "queued",
               queuedAt: 300,
               createdAt: 300,
-              pendingResume: { previous: "timed-out", message: "Finish up", baselineSeq: null, phase: "queued" },
+              pendingResume: { previous: "timed-out", message: "Finish up", baselineSeq: null, phase: "queued", restored: false },
             }),
           ],
         }),
@@ -276,7 +276,7 @@ it("renders accurate terminal no-transcript copy, server queuePosition, and hist
               threadId: "existing-thread",
               status: "queued",
               error: "Timed out earlier.",
-              pendingResume: { previous: "timed-out", message: "Continue", baselineSeq: null, phase: "queued" },
+              pendingResume: { previous: "timed-out", message: "Continue", baselineSeq: null, phase: "queued", restored: false },
             }),
           ],
         }),
@@ -295,4 +295,86 @@ it("renders accurate terminal no-transcript copy, server queuePosition, and hist
   fireEvent.click(await slot.findByRole("button", { name: /Retrying audit/ }));
   expect(slot.queryByRole("alert")).toBeNull();
   expect(slot.getByText(/Previous attempt: Timed out earlier\./)).toBeTruthy();
+});
+
+it("groups batch members under a batch header and displays workspace and execution metadata in detail view", async () => {
+  const app = await loadPluginApp(() => import("../app.tsx"));
+  const batchId = "0b9c1111-2222-3333-4444-555566667777";
+  const slot = renderSlot(
+    tabComponent(app),
+    { threadId: "origin", environment: null, params: null },
+    {
+      rpc: {
+        list: () => ({
+          runs: [
+            makeRun({
+              id: "m1",
+              title: "Security lens",
+              threadId: "thr-m1",
+              status: "completed",
+              batchId,
+              batchIndex: 0,
+            }),
+            makeRun({
+              id: "m2",
+              title: "Perf lens",
+              threadId: "thr-m2",
+              status: "running",
+              batchId,
+              batchIndex: 1,
+              providerId: "codex",
+              model: "openai/gpt-6.2-astra",
+              requestedModel: "gpt-6.2-astra",
+              executionNotes: ['Dropped service tier "fast": pi does not support service tiers.'],
+              launch: {
+                projectId: "proj",
+                environmentId: "env-1",
+                permissionMode: "accept-edits",
+                serviceTier: null,
+                target: { type: "worktree", hostId: "host-1", baseBranch: "main" },
+              },
+              workspace: {
+                mode: "worktree",
+                requestedPath: null,
+                baseBranch: "main",
+                hostId: "host-1",
+                environmentId: "env-wt",
+                path: "/tmp/wt-perf",
+                branchName: "bb/perf-lens",
+                releasedAt: null,
+              },
+            }),
+          ],
+          batches: [
+            {
+              id: batchId,
+              ownerThreadId: "origin",
+              rootThreadId: "origin",
+              title: "PR review panel",
+              memberIds: ["m1", "m2"],
+              createdAt: Date.now() - 30_000,
+              state: "open",
+              readyAt: null,
+              deliveredAt: null,
+              deliveredTo: null,
+              envelopeDigest: null,
+              deliveryAttempts: 0,
+              lastError: null,
+            },
+          ],
+        }),
+      },
+    },
+  );
+  cleanups.push(() => slot.lifecycle.unmount());
+
+  const batchGroup = await slot.findByRole("group", { name: "Batch: PR review panel" });
+  expect(batchGroup.textContent).toContain("PR review panel");
+  expect(batchGroup.textContent).toContain("1 of 2 settled");
+
+  fireEvent.click(await slot.findByRole("button", { name: /Perf lens/ }));
+  expect(slot.getByText("Worktree · bb/perf-lens")).toBeTruthy();
+  expect(slot.getByText("Permission: accept-edits")).toBeTruthy();
+  expect(slot.getByText("Requested: gpt-6.2-astra")).toBeTruthy();
+  expect(slot.getByText(/Dropped service tier/)).toBeTruthy();
 });

@@ -1,5 +1,17 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { boundOutput, classifyMessage, completionEnvelope, OUTPUT_LIMIT, selectFinalOnly, selectOutput } from "./output.ts";
+import {
+  allocateBatchShares,
+  BATCH_OUTPUT_LIMIT,
+  batchEnvelope,
+  boundOutput,
+  classifyMessage,
+  completionEnvelope,
+  OUTPUT_LIMIT,
+  selectFinalOnly,
+  selectOutput,
+} from "./output.ts";
+import { makeRun } from "./run-fixture.ts";
 import type { TurnFacts, TurnWindow } from "./transcript.ts";
 
 function makeTurn(turnId: string, items: TurnFacts["items"], startedSeq = 1): TurnFacts {
@@ -280,5 +292,77 @@ describe("boundOutput and completionEnvelope", () => {
         expect(envelope.slice(headerMatch![0].length, firstNewline)).toContain("subagent_resume");
       }
     }
+  });
+
+  it("places workspace notes on the header line so run.output === envelope.output stays exact", () => {
+    const run = makeRun({
+      id: "14403e24-4f00-4c52-bb19-2f23e98aa6a4",
+      title: "Worktree audit",
+      status: "completed",
+      threadId: "thr_wt123",
+      output: "All checks passed.",
+      workspace: {
+        mode: "worktree",
+        requestedPath: null,
+        baseBranch: "main",
+        hostId: "host-1",
+        environmentId: "env-wt",
+        path: "/tmp/wt-1",
+        branchName: "bb/wt-1",
+        releasedAt: null,
+      },
+    });
+    const envelope = completionEnvelope(run, { retentionHours: 24 });
+    const firstNewline = envelope.indexOf("\n");
+    const header = envelope.slice(0, firstNewline);
+    expect(header).toContain("Workspace: worktree /tmp/wt-1 (branch bb/wt-1 from main)");
+    const footer = /\nFull transcript: @thread:(thr_[a-z0-9]+)$/.exec(envelope);
+    expect(footer).toBeTruthy();
+    expect(envelope.slice(firstNewline + 1, footer!.index)).toBe(run.output);
+  });
+
+  it("water-fills batch shares and produces a SHA-256 verified batch envelope matching Workstreams' parser", () => {
+    const shares = allocateBatchShares([500, 30_000, 30_000, 30_000, 30_000], 96_000);
+    expect(shares[0]).toBe(500);
+    expect(shares.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(96_000);
+    expect(shares[1]).toBeGreaterThan(20_000);
+
+    const nineHuge = allocateBatchShares(Array(9).fill(32_000), BATCH_OUTPUT_LIMIT);
+    expect(nineHuge.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(BATCH_OUTPUT_LIMIT);
+
+    const batchId = "0b9c1111-2222-3333-4444-555566667777";
+    const members = [
+      makeRun({
+        id: "1a2b1111-2222-3333-4444-555566667777",
+        title: "Security",
+        status: "completed",
+        threadId: "thr_sec",
+        output: "No vulnerabilities found.",
+      }),
+      makeRun({
+        id: "3c4d1111-2222-3333-4444-555566667777",
+        title: "Perf",
+        status: "failed",
+        threadId: null,
+        error: "Spawn failed.",
+        output: "",
+      }),
+      makeRun({
+        id: "5e6f1111-2222-3333-4444-555566667777",
+        title: "API",
+        status: "running",
+        control: "user",
+        threadId: "thr_api",
+        output: "",
+      }),
+    ];
+    const { text, digest } = batchEnvelope({ id: batchId, title: 'PR "review" panel' }, members);
+    expect(digest).toBe(createHash("sha256").update(text).digest("hex"));
+    expect(text).toContain(`Subagent batch "PR \\"review\\" panel" (${batchId}) settled: 1 completed, 1 failed, 1 detached.`);
+    expect(text).toContain(`[subagent batch ${batchId} member 1/3]`);
+    expect(text).toContain(`[subagent batch ${batchId} member 2/3]`);
+    expect(text).toContain("Full transcript: none");
+    expect(text).toContain(`[subagent batch ${batchId} member 3/3]`);
+    expect(text).toContain(") detached.");
   });
 });

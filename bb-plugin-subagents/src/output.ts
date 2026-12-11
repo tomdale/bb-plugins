@@ -1,8 +1,11 @@
-import type { Run } from "./contracts.ts";
+import { createHash } from "node:crypto";
+import type { Batch, Run } from "./contracts.ts";
 import { declaresComplete } from "./timeout.ts";
 import type { TurnFacts, TurnWindow } from "./transcript.ts";
 
 export const OUTPUT_LIMIT = 32_000;
+export const BATCH_OUTPUT_LIMIT = 96_000;
+const BATCH_MEMBER_FLOOR = 2_000;
 const GARBLED_MAX_CHARS = 40;
 const STUB_MAX_CHARS = 300;
 const SUBSTANTIVE_MIN_CHARS = 200;
@@ -278,6 +281,7 @@ function unclosedFenceMarker(text: string): string | null {
 export function boundOutput(
   text: string,
   limit = OUTPUT_LIMIT,
+  options?: { marker?: (omitted: number) => string },
 ): { text: string; originalLength: number; truncated: boolean } {
   const originalLength = text.length;
   if (limit <= 0) {
@@ -288,8 +292,10 @@ export function boundOutput(
   }
 
   const shortMarker = "\n…\n";
-  const makeMarker = (omitted: number) =>
-    `\n\n[… ${omitted} characters omitted; the full report is in the worker transcript linked below …]\n\n`;
+  const makeMarker =
+    options?.marker ??
+    ((omitted: number) =>
+      `\n\n[… ${omitted} characters omitted; the full report is in the worker transcript linked below …]\n\n`);
 
   const sampleMarker = makeMarker(originalLength);
   if (limit <= sampleMarker.length + 16) {
@@ -360,13 +366,42 @@ function headerNote(...parts: (string | null | undefined)[]): string {
     .slice(0, 600);
 }
 
+/** Concise one-line workspace note placed on the header line so `run.output === envelope.output` stays exact. */
+export function workspaceHeaderNote(
+  run: Pick<Run, "id" | "workspace">,
+  retentionHours?: number,
+): string | null {
+  const ws = run.workspace;
+  if (!ws || ws.mode === "shared") return null;
+  if (ws.mode === "directory") {
+    const dir = ws.path ?? ws.requestedPath;
+    return dir ? `Workspace: folder ${dir}.` : null;
+  }
+  const loc = ws.path ?? "worktree";
+  const branch = ws.branchName
+    ? `branch ${ws.branchName}${ws.baseBranch ? ` from ${ws.baseBranch}` : ""}`
+    : ws.baseBranch
+      ? `from ${ws.baseBranch}`
+      : "";
+  const kept =
+    ws.releasedAt !== null
+      ? "released"
+      : retentionHours && retentionHours > 0
+        ? `kept until original thread archives, ${retentionHours}h after settling, or subagent_kill({ id: ${JSON.stringify(run.id)}, removeWorktree: true })`
+        : `kept until original thread archives or subagent_kill({ id: ${JSON.stringify(run.id)}, removeWorktree: true })`;
+  return `Workspace: worktree ${loc}${branch ? ` (${branch})` : ""}; ${kept}.`;
+}
+
 /**
  * Formats a completion notification whose outer envelope stays compatible with
  * Workstreams' `subagentEnvelope()` for all terminal statuses (`Full transcript:`
  * is always the final line, and `run.output === envelope.output`).
  */
 export function completionEnvelope(
-  run: Pick<Run, "id" | "title" | "status" | "error" | "output" | "outputWarning" | "threadId">,
+  run: Pick<Run, "id" | "title" | "status" | "error" | "output" | "outputWarning" | "threadId"> & {
+    workspace?: Run["workspace"];
+  },
+  options?: { retentionHours?: number },
 ): string {
   const warning = run.outputWarning
     ? `Warning: ${run.outputWarning}${
@@ -379,6 +414,137 @@ export function completionEnvelope(
     run.status !== "completed"
       ? `Resume it with subagent_resume({ id: ${JSON.stringify(run.id)}, message? }) to continue with its context.`
       : null;
-  const note = headerNote(run.error, warning, resumeHint);
-  return `Subagent ${JSON.stringify(run.title)} (${run.id}) ${run.status}. ${note}\n${run.output}\nFull transcript: @thread:${run.threadId}`;
+  const wsNote = run.workspace ? workspaceHeaderNote({ id: run.id, workspace: run.workspace }, options?.retentionHours) : null;
+  const note = headerNote(run.error, warning, wsNote, resumeHint);
+  const transcript = run.threadId ? `@thread:${run.threadId}` : "none";
+  return `Subagent ${JSON.stringify(run.title)} (${run.id}) ${run.status}. ${note}\n${run.output}\nFull transcript: ${transcript}`;
+}
+
+/**
+ * Water-fills `budget` across `lengths`: short members receive their full text
+ * and unused budget flows evenly to longer members, bounded by `[floor, cap]`.
+ */
+export function allocateBatchShares(
+  lengths: readonly number[],
+  budget = BATCH_OUTPUT_LIMIT,
+  floor = BATCH_MEMBER_FLOOR,
+  cap = OUTPUT_LIMIT,
+): number[] {
+  const n = lengths.length;
+  if (n === 0) return [];
+  const shares = new Array<number>(n).fill(0);
+  const active = new Set<number>();
+  let remaining = budget;
+
+  for (let i = 0; i < n; i++) {
+    const need = Math.min(cap, Math.max(0, lengths[i]!));
+    const base = Math.min(need, floor);
+    shares[i] = base;
+    remaining -= base;
+    if (need > base) active.add(i);
+  }
+
+  while (remaining > 0 && active.size > 0) {
+    const extraEach = Math.floor(remaining / active.size);
+    if (extraEach === 0) {
+      for (const idx of active) {
+        if (remaining <= 0) break;
+        const need = Math.min(cap, lengths[idx]!);
+        if (shares[idx]! < need) {
+          shares[idx]! += 1;
+          remaining -= 1;
+        }
+      }
+      break;
+    }
+    let progressed = false;
+    for (const idx of [...active]) {
+      const need = Math.min(cap, lengths[idx]!);
+      const room = need - shares[idx]!;
+      const add = Math.min(room, extraEach);
+      if (add > 0) {
+        shares[idx]! += add;
+        remaining -= add;
+        progressed = true;
+      }
+      if (shares[idx]! >= need) active.delete(idx);
+    }
+    if (!progressed) break;
+  }
+  return shares;
+}
+
+export function batchSection(
+  run: Run,
+  sectionOutput: string,
+  options?: { retentionHours?: number },
+): string {
+  if (run.control !== "agent") {
+    const transcript = run.threadId ? `@thread:${run.threadId}` : "none";
+    const note = headerNote(
+      `The user took it over as child thread ${transcript}; it no longer reports here.`,
+      workspaceHeaderNote(run, options?.retentionHours),
+    );
+    return `Subagent ${JSON.stringify(run.title)} (${run.id}) detached. ${note}\n\nFull transcript: ${transcript}`;
+  }
+  return completionEnvelope({ ...run, output: sectionOutput }, options);
+}
+
+/**
+ * Formats one combined batch notification and computes its SHA-256 hex digest
+ * over the exact trimmed text (verified by Workstreams' `withoutSubagentDeliveries`).
+ */
+export function batchEnvelope(
+  batch: Pick<Batch, "id" | "title">,
+  members: readonly Run[],
+  options?: { budget?: number; retentionHours?: number },
+): { text: string; digest: string } {
+  const counts: Record<"completed" | "failed" | "timed-out" | "killed" | "detached", number> = {
+    completed: 0,
+    failed: 0,
+    "timed-out": 0,
+    killed: 0,
+    detached: 0,
+  };
+  for (const member of members) {
+    if (member.control !== "agent") counts.detached += 1;
+    else if (member.status === "completed") counts.completed += 1;
+    else if (member.status === "failed") counts.failed += 1;
+    else if (member.status === "timed-out") counts["timed-out"] += 1;
+    else counts.killed += 1;
+  }
+
+  const order: (keyof typeof counts)[] = ["completed", "failed", "timed-out", "killed", "detached"];
+  const summary = order
+    .filter(key => counts[key] > 0)
+    .map(key => `${counts[key]} ${key}`)
+    .join(", ");
+
+  const rawOutputs = members.map(member => (member.control !== "agent" ? "" : member.output));
+  const shares = allocateBatchShares(rawOutputs.map(o => o.length), options?.budget ?? BATCH_OUTPUT_LIMIT);
+
+  const sections = members.map((member, index) => {
+    const raw = rawOutputs[index]!;
+    const share = shares[index]!;
+    const bounded =
+      raw.length <= share
+        ? raw
+        : boundOutput(raw, share, {
+            marker: omitted =>
+              `\n\n[… ${omitted} characters omitted; subagent_status({ id: ${JSON.stringify(member.id)} }) returns up to ${OUTPUT_LIMIT.toLocaleString("en-US")} characters and the transcript below has the rest …]\n\n`,
+          }).text;
+    return `[subagent batch ${batch.id} member ${index + 1}/${members.length}]\n${batchSection(member, bounded, options)}`;
+  });
+
+  const text = [
+    `Subagent batch ${JSON.stringify(batch.title)} (${batch.id}) settled: ${summary}.`,
+    `Read a member's full stored output with subagent_status({ id }); subagent_resume({ id, message? }) continues one, and it then reports on its own.`,
+    "",
+    sections.join("\n\n"),
+  ]
+    .join("\n")
+    .trim();
+
+  const digest = createHash("sha256").update(text).digest("hex");
+  return { text, digest };
 }
