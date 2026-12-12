@@ -70,6 +70,10 @@ export const workspaceSchema = z.object({
   path: z.string().nullable().default(null),
   branchName: z.string().nullable().default(null),
   releasedAt: z.number().nullable().default(null),
+  /** True while an explicit or timer-driven worktree archive/release is in flight or awaiting retry. */
+  releasePending: z.boolean().default(false),
+  /** Set once when automatic retention deferred release because the worktree was dirty or unreadable. */
+  retentionDeferredAt: z.number().nullable().default(null),
 });
 
 export type RunWorkspace = z.output<typeof workspaceSchema>;
@@ -83,6 +87,8 @@ const defaultWorkspace = (): RunWorkspace => ({
   path: null,
   branchName: null,
   releasedAt: null,
+  releasePending: false,
+  retentionDeferredAt: null,
 });
 
 const rawRunSchema = z.object({
@@ -170,7 +176,7 @@ const rawRunSchema = z.object({
   /** Exact BB queued-message row ID holding this worker's latest message while BB has not dispatched it. */
   awaitingDispatch: z.string().nullable().default(null),
   /** Kind of held message tracked by `awaitingDispatch`, so cancellation handles each cleanly. */
-  awaitingDispatchKind: z.enum(["start", "resume", "restatement"]).nullable().default(null),
+  awaitingDispatchKind: z.enum(["start", "resume", "restatement", "batch-report"]).nullable().default(null),
   spawnAttempts: z.number().default(0),
   /** Event sequence the current dispatch started after; omitted legacy resumed rows normalize to null (latest turn only). */
   sinceSeq: z.number().nullable().optional(),
@@ -213,6 +219,15 @@ export const runSchema = rawRunSchema.transform(run => ({
 
 export type Run = z.output<typeof runSchema>;
 
+export const batchMemberOutcomeSchema = z.enum(["completed", "failed", "timed-out", "killed", "detached"]);
+
+export const batchMemberStateSchema = z.object({
+  id: z.string(),
+  threadId: z.string().nullable(),
+  status: z.string(),
+  control: z.string(),
+});
+
 export const batchSchema = z.object({
   id: z.string(),
   ownerThreadId: z.string(),
@@ -224,6 +239,8 @@ export const batchSchema = z.object({
   readyAt: z.number().nullable().default(null),
   deliveredAt: z.number().nullable().default(null),
   deliveredTo: z.string().nullable().default(null),
+  /** Frozen member outcomes captured when the batch closes at `ready`. */
+  memberOutcomes: z.record(z.string(), batchMemberOutcomeSchema).nullable().default(null),
   envelope: z.string().nullable().default(null),
   envelopeDigest: z.string().nullable().default(null),
   deliveryAttempts: z.number().default(0),
@@ -232,7 +249,10 @@ export const batchSchema = z.object({
 
 export type Batch = z.output<typeof batchSchema>;
 
-export const batchSummarySchema = batchSchema.omit({ envelope: true });
+export const batchSummarySchema = batchSchema.omit({ envelope: true }).extend({
+  /** Lightweight current member states (including detached & queued members) populated dynamically by `list`. */
+  members: z.array(batchMemberStateSchema).optional(),
+});
 export type BatchSummary = z.output<typeof batchSummarySchema>;
 
 const target = z.object({ id: z.string().min(1) }).strict();

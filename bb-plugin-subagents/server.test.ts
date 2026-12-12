@@ -1940,9 +1940,9 @@ describe("background subagents", () => {
               (!args.path || e.path === args.path),
           ) as never,
       );
-      host.harness.inspection.sdk.stub("files.list", async ({ path }: { path: string }) => {
+      host.harness.inspection.sdk.stub("hosts.directory", async ({ path }: { path: string }) => {
         if (path === "/missing/dir") throw new Error("ENOENT");
-        return { entries: [] } as never;
+        return { directory: path, parent: "/", entries: [], roots: ["/"] } as never;
       });
       host.harness.inspection.sdk.stub("threads.spawn", async (args: Record<string, unknown>) => {
         const env = args.environment as { type: string; workspace?: { type?: string }; environmentId?: string };
@@ -2061,7 +2061,7 @@ describe("background subagents", () => {
               {
                 ...catalogModel("gpt-6.1-sol", ["medium", "high"]),
                 isDefault: true,
-                supportedServiceTiers: ["default", "fast"],
+                supportedServiceTiers: [{ id: "default" }, { id: "fast" }],
               },
               {
                 ...catalogModel("openai/gpt-6.2-sol-fast", ["medium"]),
@@ -2116,12 +2116,12 @@ describe("background subagents", () => {
         serviceTier: "fast",
       });
 
-      // 3. Codex -fast model drops inherited fast tier cleanly instead of crashing spawn
+      // 3. Codex -fast model resets inherited fast tier to explicit "default" instead of omitting or crashing
       await host.create("origin", "Fast model check", { provider: "codex", model: "gpt-6.2-sol-fast" });
       expect(host.harness.inspection.sdk.callsTo("threads.spawn").at(-1)![0]).toMatchObject({
         providerId: "codex",
         model: "openai/gpt-6.2-sol-fast",
-        serviceTier: undefined,
+        serviceTier: "default",
       });
 
       // 4. Never-raise permissions: accept-edits codex owner cannot launch full-only pi worker
@@ -2140,6 +2140,288 @@ describe("background subagents", () => {
       // 5. Unknown model includes cross-provider hint
       await expect(host.create("origin", "Wrong provider model", { model: "claude-opus-5.5" })).rejects.toThrow(
         /pi lists vercel-ai-gateway\/anthropic\/claude-opus-5\.5; pass provider: "pi"/,
+      );
+    });
+  });
+
+  describe("Tier 2 Astra review regressions", () => {
+    it("B1: retention sweep keeps dirty worktrees and notifies once, releasing only provably clean worktrees", async () => {
+      const host = await setup({ worktreeRetentionHours: 1 });
+      const envs = new Map<string, Record<string, unknown>>([
+        [
+          "environment",
+          {
+            id: "environment",
+            hostId: "host-1",
+            projectId: "project",
+            path: "/repo/main",
+            branchName: "main",
+            isGitRepo: true,
+            managed: true,
+            status: "ready",
+            lifecycle: { phase: "active" },
+            hostLifecycle: "active",
+          },
+        ],
+        [
+          "env-wt-dirty",
+          {
+            id: "env-wt-dirty",
+            hostId: "host-1",
+            projectId: "project",
+            path: "/tmp/wt-dirty",
+            branchName: "bb/dirty",
+            isGitRepo: true,
+            isWorktree: true,
+            managed: true,
+            status: "ready",
+            lifecycle: { phase: "active" },
+          },
+        ],
+      ]);
+      host.harness.inspection.sdk.stub("environments.get", async ({ environmentId }: { environmentId: string }) => envs.get(environmentId) as never);
+      host.harness.inspection.sdk.stub("threads.spawn", async (args: { projectId: string }) => {
+        const thread = makeThreadResponse({
+          id: "wt-worker-1",
+          projectId: args.projectId,
+          environmentId: "env-wt-dirty",
+          providerId: "pi",
+          status: "active",
+          visibility: "hidden",
+        });
+        host.threads.set(thread.id, thread);
+        return thread;
+      });
+      let dirty = true;
+      host.harness.inspection.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => {
+        if (method === "workspaceStatus") {
+          return {
+            outcome: "available",
+            workspace: {
+              workingTree: {
+                hasUncommittedChanges: dirty,
+                fileCount: dirty ? 2 : 0,
+                state: dirty ? "dirty_uncommitted" : "clean",
+              },
+            },
+          } as never;
+        }
+        if (method === "otherRepoChanges") {
+          return { "env-wt-dirty": { repos: null } } as never;
+        }
+        return {} as never;
+      });
+
+      const wt = await host.create("origin", "Edit files", { worktree: true });
+      host.threads.get(wt.threadId)!.status = "idle";
+      await reconcileOnce(host);
+      // Backdate settledAt past 1 hour
+      setRun(host, wt.id, { settledAt: Date.now() - 2 * 3_600_000 });
+
+      const sendsBefore = sentTo(host, "origin").length;
+      await reconcileOnce(host);
+      // Dirty worktree MUST NOT be archived; owner gets one notice
+      expect(host.threads.get(wt.threadId)!.archivedAt).toBeNull();
+      expect((await host.list()).runs[0]!.workspace.releasedAt).toBeNull();
+      expect((await host.list()).runs[0]!.workspace.retentionDeferredAt).not.toBeNull();
+      expect(sentTo(host, "origin").length).toBe(sendsBefore + 1);
+      expect(sentTo(host, "origin").at(-1)!.input[0]!.text).toContain("uncommitted changes");
+
+      // Second sweep does NOT spam a duplicate notice
+      await reconcileOnce(host);
+      expect(sentTo(host, "origin").length).toBe(sendsBefore + 1);
+
+      // Once clean, automatic sweep releases and archives
+      dirty = false;
+      await reconcileOnce(host);
+      expect(host.threads.get(wt.threadId)!.archivedAt).not.toBeNull();
+      expect((await host.list()).runs[0]!.workspace.releasedAt).not.toBeNull();
+    });
+
+    it("B2: thread.idle emitted when restoreEnvironment finishes delivers resume once instead of settling the old turn", async () => {
+      const host = await setup();
+      const run = await host.create("origin", "Worktree task.");
+      host.threads.get(run.threadId)!.status = "idle";
+      host.setOutput("Old turn output", run.threadId);
+      await reconcileOnce(host);
+
+      // Mark run as released worktree needing restore
+      setRun(host, run.id, {
+        workspace: {
+          mode: "worktree",
+          requestedPath: null,
+          baseBranch: "main",
+          hostId: "host-1",
+          environmentId: "env-wt",
+          path: "/tmp/wt",
+          branchName: "bb/wt",
+          releasedAt: Date.now(),
+          releasePending: false,
+          retentionDeferredAt: null,
+        },
+      });
+      host.threads.get(run.threadId)!.canRestoreEnvironment = true;
+      host.harness.inspection.sdk.stub("threads.restoreEnvironment", async ({ threadId }: { threadId: string }) => {
+        const t = host.threads.get(threadId)!;
+        t.canRestoreEnvironment = false;
+        t.status = "idle";
+        return t;
+      });
+
+      const originSendsBefore = sentTo(host, "origin").length;
+      const workerSendsBefore = sentTo(host, run.threadId).length;
+      await host.harness.behavior.callAgentTool(
+        "subagent_resume",
+        { id: run.id, message: "Continue with step 2" },
+        { threadId: "origin" },
+      );
+
+      // BB emits thread.idle when restore finishes BEFORE reconcile runs
+      await host.harness.behavior.emitThreadEvent("thread.idle", {
+        thread: host.threads.get(run.threadId)!,
+        lastAssistantText: "Old turn output",
+      });
+      await new Promise(resolve => setTimeout(resolve, 25));
+
+      // Must have sent the resume instructions once and stayed running (NOT completed with old output!)
+      expect(sentTo(host, "origin").length).toBe(originSendsBefore);
+      expect(sentTo(host, run.threadId).length).toBe(workerSendsBefore + 1);
+      expect(sentTo(host, run.threadId).at(-1)!.input[0]!.text).toContain("Continue with step 2");
+      expect((await host.list()).runs[0]).toMatchObject({ status: "running", pendingResume: null });
+    });
+
+    it("B3: late child batch report skips a settled unarchived worktree coordinator and delivers to root", async () => {
+      const host = await setup({ maxConcurrent: 4, maxDepth: 2 });
+      const coord = await host.create("origin", "Worktree coordinator");
+      // Make coordinator a retained worktree run so it stays UNARCHIVED when killed
+      setRun(host, coord.id, {
+        workspace: {
+          mode: "worktree",
+          requestedPath: null,
+          baseBranch: "main",
+          hostId: "host-1",
+          environmentId: "env-wt",
+          path: "/tmp/wt-coord",
+          branchName: "bb/coord",
+          releasedAt: null,
+          releasePending: false,
+          retentionDeferredAt: null,
+        },
+      });
+      const childBatch = JSON.parse(
+        (await host.harness.behavior.callAgentTool(
+          "subagent_batch",
+          {
+            title: "Child batch",
+            tasks: [{ task: "C1" }, { task: "C2" }],
+          },
+          { threadId: coord.threadId, projectId: "project" },
+        )) as string,
+      ) as { batch: string; runs: { id: string; threadId: string }[] };
+
+      // Kill coordinator while children are running -> coordinator stays UNARCHIVED (retained worktree!)
+      await host.harness.behavior.callAgentTool("subagent_kill", { id: coord.id }, { threadId: "origin" });
+      expect(host.threads.get(coord.threadId)!.archivedAt).toBeNull();
+
+      const coordSendsBefore = sentTo(host, coord.threadId).length;
+      const originSendsBefore = sentTo(host, "origin").length;
+      for (const m of childBatch.runs) {
+        host.threads.get(m.threadId)!.status = "idle";
+        await host.harness.behavior.emitThreadEvent("thread.idle", {
+          thread: host.threads.get(m.threadId)!,
+          lastAssistantText: "Child result",
+        });
+      }
+      await new Promise(resolve => setTimeout(resolve, 35));
+
+      // Late batch report MUST go to origin, NOT restart the settled hidden worktree coordinator!
+      expect(sentTo(host, coord.threadId).length).toBe(coordSendsBefore);
+      expect(sentTo(host, "origin").length).toBe(originSendsBefore + 1);
+      expect(sentTo(host, "origin").at(-1)!.input[0]!.text).toContain('Subagent batch "Child batch"');
+    });
+
+    it("S6: killBatch on a delivered batch does not kill a member that was later resumed independently", async () => {
+      const host = await setup({ maxConcurrent: 4 });
+      const b = JSON.parse(
+        (await host.harness.behavior.callAgentTool(
+          "subagent_batch",
+          { title: "Done batch", tasks: [{ task: "A" }, { task: "B" }] },
+          { threadId: "origin", projectId: "project" },
+        )) as string,
+      ) as { batch: string; runs: { id: string; threadId: string }[] };
+
+      for (const m of b.runs) {
+        host.threads.get(m.threadId)!.status = "idle";
+        await host.harness.behavior.emitThreadEvent("thread.idle", {
+          thread: host.threads.get(m.threadId)!,
+          lastAssistantText: "Done",
+        });
+      }
+      await new Promise(resolve => setTimeout(resolve, 35));
+
+      // Independently resume member A after batch is delivered
+      await host.harness.behavior.callAgentTool(
+        "subagent_resume",
+        { id: b.runs[0]!.id, message: "Independent follow-up" },
+        { threadId: "origin" },
+      );
+      expect((await host.list()).runs.find(r => r.id === b.runs[0]!.id)!.status).toBe("running");
+
+      // Calling killBatch on the old delivered batch MUST NOT kill member A!
+      await host.harness.behavior.callAgentTool("subagent_kill", { batch: b.batch }, { threadId: "origin" });
+      expect((await host.list()).runs.find(r => r.id === b.runs[0]!.id)!.status).toBe("running");
+
+      // And batch status counts remain frozen at 2 completed (not 1 working)
+      const batchStatus = JSON.parse(
+        (await host.harness.behavior.callAgentTool("subagent_status", { batch: b.batch }, { threadId: "origin" })) as string,
+      );
+      expect(batchStatus.batch.counts).toMatchObject({ total: 2, completed: 2, working: 0 });
+    });
+
+    it("S7 & S8: rejects plugin-held string heldBy and nested worktree from a different-repo directory", async () => {
+      const host = await setup();
+      const envs = new Map<string, Record<string, unknown>>([
+        [
+          "environment",
+          {
+            id: "environment",
+            hostId: "host-1",
+            projectId: "project",
+            path: "/repo/other-repo",
+            branchName: "main",
+            isGitRepo: true,
+            isWorktree: false,
+            managed: false,
+            status: "ready",
+            lifecycle: { phase: "active" },
+            hostLifecycle: "active",
+          },
+        ],
+        [
+          "env-plugin-held",
+          {
+            id: "env-plugin-held",
+            hostId: "host-1",
+            projectId: "project",
+            path: "/repo/held",
+            branchName: "main",
+            isGitRepo: true,
+            status: "ready",
+            lifecycle: { phase: "active" },
+            heldBy: "plugin:workforest",
+          },
+        ],
+      ]);
+      host.harness.inspection.sdk.stub("environments.get", async ({ environmentId }: { environmentId: string }) => envs.get(environmentId) as never);
+      host.harness.inspection.sdk.stub("environments.list", async ({ path }: { path?: string }) =>
+        [...envs.values()].filter(e => !path || e.path === path) as never,
+      );
+      host.harness.inspection.sdk.stub("hosts.directory", async ({ path }: { path: string }) => ({ directory: path }) as never);
+      host.harness.inspection.sdk.stub("projects.get", async () => ({ id: "project", checkoutPath: "/repo/main-project" }) as never);
+
+      await expect(host.create("origin", "Try held dir", { directory: "/repo/held" })).rejects.toThrow(/held by another plugin/);
+      await expect(host.create("origin", "Wrong repo worktree", { worktree: true })).rejects.toThrow(
+        /project's main repository/,
       );
     });
   });

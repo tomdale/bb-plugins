@@ -64,7 +64,7 @@ const codexModels: CatalogModelEntry[] = [
     defaultReasoningEffort: "high",
     reasoningDiscovery: "known",
     supportedReasoningEfforts: [{ reasoningEffort: "medium" }, { reasoningEffort: "high" }, { reasoningEffort: "ultra" }],
-    supportedServiceTiers: ["default", "fast"],
+    supportedServiceTiers: [{ id: "default" }, { id: "fast" }],
   },
   {
     id: "openai/gpt-6.1-sol",
@@ -73,7 +73,7 @@ const codexModels: CatalogModelEntry[] = [
     defaultReasoningEffort: "high",
     reasoningDiscovery: "known",
     supportedReasoningEfforts: [{ reasoningEffort: "high" }],
-    supportedServiceTiers: ["default", "fast"],
+    supportedServiceTiers: [{ id: "default" }, { id: "fast" }],
   },
   {
     id: "openai/gpt-6.2-astra",
@@ -82,7 +82,7 @@ const codexModels: CatalogModelEntry[] = [
     defaultReasoningEffort: "high",
     reasoningDiscovery: "known",
     supportedReasoningEfforts: [{ reasoningEffort: "high" }, { reasoningEffort: "xhigh" }],
-    supportedServiceTiers: ["default", "fast"],
+    supportedServiceTiers: [{ id: "default" }, { id: "fast" }],
   },
   {
     id: "openai/gpt-6.2-sol-fast",
@@ -246,7 +246,7 @@ describe("resolveReasoning, reconcilePermission, reconcileServiceTier", () => {
         entry: codexModels[3], // supportedServiceTiers: []
         providerId: "codex",
       }),
-    ).toMatchObject({ tier: null, note: expect.stringContaining("does not support it") });
+    ).toMatchObject({ tier: "default", note: expect.stringContaining('Reset service tier from "fast" to "default"') });
 
     expect(
       reconcileServiceTier({
@@ -257,10 +257,27 @@ describe("resolveReasoning, reconcilePermission, reconcileServiceTier", () => {
       }),
     ).toEqual({ tier: "fast" });
   });
+
+  it("preserves explicit unverifiable reasoning effort with a note when reasoningDiscovery is unknown", () => {
+    const unknownModel: CatalogModelEntry = {
+      id: "custom/model",
+      model: "custom/model",
+      defaultReasoningEffort: "medium",
+      reasoningDiscovery: "unknown",
+      supportedReasoningEfforts: [],
+    };
+    expect(
+      resolveReasoning({
+        entry: unknownModel,
+        requested: "high",
+        providerId: "pi",
+      }),
+    ).toMatchObject({ level: "high", note: expect.stringContaining("not verifiable") });
+  });
 });
 
 describe("validateWorkspaceInput", () => {
-  it("validates mutual exclusivity, absolute paths, and branch names vs SHAs", () => {
+  it("validates mutual exclusivity, absolute paths, and BB Git branch-name rules vs SHAs", () => {
     expect(validateWorkspaceInput({})).toEqual({ mode: "shared" });
     expect(validateWorkspaceInput({ directory: "/tmp/review/" })).toEqual({ mode: "directory", path: "/tmp/review" });
     expect(validateWorkspaceInput({ worktree: true, baseBranch: "main" })).toEqual({
@@ -272,5 +289,8 @@ describe("validateWorkspaceInput", () => {
     expect(() => validateWorkspaceInput({ directory: "relative/path" })).toThrow(/absolute/);
     expect(() => validateWorkspaceInput({ worktree: true, baseBranch: "1db326bd1ee0" })).toThrow(/branch name/);
     expect(() => validateWorkspaceInput({ worktree: true, baseBranch: "bad..ref" })).toThrow(/Invalid baseBranch/);
+    expect(() => validateWorkspaceInput({ worktree: true, baseBranch: "feature." })).toThrow(/Invalid baseBranch/);
+    expect(() => validateWorkspaceInput({ worktree: true, baseBranch: "topic/.hidden" })).toThrow(/Invalid baseBranch/);
+    expect(() => validateWorkspaceInput({ worktree: true, baseBranch: "HEAD" })).toThrow(/Invalid baseBranch/);
   });
 });

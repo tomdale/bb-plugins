@@ -41,6 +41,8 @@ export function makeRun(overrides: Partial<Run> = {}): Run {
       path: null,
       branchName: null,
       releasedAt: null,
+      releasePending: false,
+      retentionDeferredAt: null,
     },
     queuedAt: null,
     queueSeq: null,

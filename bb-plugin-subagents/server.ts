@@ -78,7 +78,7 @@ export default async function plugin(bb: BbPluginApi, options?: StatusSummarizer
   bb.agents.registerTool({
     name: "subagent_batch",
     description:
-      "Start 2–16 background subagents as one batch and get one combined report in this thread when every member has settled (completed, failed, timed out, killed, or detached). Individual members do not report separately while the batch is open, so end your turn instead of polling. Members queue like subagent_create and inherit optional batch-level provider, model, reasoningLevel, timeout, directory, worktree, and baseBranch defaults. A member you resume before the batch reports rejoins it; one resumed after the batch reported reports on its own. Each member needs a finite timeout (timeout: 0 is rejected). The combined report shares about 96,000 characters across members; subagent_status({ id }) returns a member's full stored output.",
+      "Start 2–16 background subagents as one batch and get one combined report in this thread when every member has settled (completed, failed, timed out, killed, or detached). Individual members do not report separately while the batch is open, so end your turn instead of polling. Members queue like subagent_create and inherit optional batch-level provider, model, reasoningLevel, timeout, directory, worktree, and baseBranch defaults. A member you resume while the batch is still open rejoins it; once every member settles and the batch closes, later resumes report on their own. Each member needs a finite timeout (timeout: 0 is rejected). The combined report shares about 96,000 characters across members; subagent_status({ id }) returns a member's full stored output.",
     parameters: batchInput,
     async execute(input, { threadId }) {
       const { batch, runs, warnings } = await service.createBatch(threadId, input);
@@ -129,7 +129,7 @@ export default async function plugin(bb: BbPluginApi, options?: StatusSummarizer
   bb.agents.registerTool({
     name: "subagent_resume",
     description:
-      "Continue a settled subagent you own (completed, failed, timed out, or killed) in its existing session, with a fresh time budget. Optional message steers it with new instructions; without one it continues where it left off. A completed subagent needs a message. At capacity, the resume queues the same way as subagent_create. A member resumed while its batch is still open rejoins the batch; one resumed after delivery reports on its own. Cannot resume working runs, queued runs, detached sessions, or peers' runs.",
+      "Continue a settled subagent you own (completed, failed, timed out, or killed) in its existing session, with a fresh time budget. Optional message steers it with new instructions; without one it continues where it left off. A completed subagent needs a message. At capacity, the resume queues the same way as subagent_create. A member resumed while its batch is still open rejoins the batch; once the batch closes, later resumes report on their own. Cannot resume working runs, queued runs, detached sessions, or peers' runs.",
     parameters: resumeInput,
     async execute(input, { threadId }) {
       const run = await service.resume(threadId, input);

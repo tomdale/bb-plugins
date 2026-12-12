@@ -310,6 +310,8 @@ describe("boundOutput and completionEnvelope", () => {
         path: "/tmp/wt-1",
         branchName: "bb/wt-1",
         releasedAt: null,
+        releasePending: false,
+        retentionDeferredAt: null,
       },
     });
     const envelope = completionEnvelope(run, { retentionHours: 24 });

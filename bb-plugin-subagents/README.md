@@ -46,4 +46,6 @@ The core lifecycle owner is the original thread; its archive/delete lifecycle ca
 
 From this package: `npm ci`, `npm run typecheck`, `npm test`, `npm run build`. Run `scripts/bb-plugin-smoke <plugin-path>` from the repository root for isolated activation. Install a built canonical copy with `bb plugin install <canonical>/bb-plugin-subagents --yes`.
 
+Before downgrading to a build that predates batches or workspace routing, finish or stop any queued `directory` or `worktree` runs, pending restores, and open or ready batches so an older build cannot launch isolated runs in the shared checkout or reject newer run states.
+
 Inspired by the MIT-licensed reference package; this implementation uses BB's public Plugin SDK and native provider sessions.

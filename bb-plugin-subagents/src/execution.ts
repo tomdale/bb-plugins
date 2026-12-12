@@ -28,7 +28,8 @@ export interface CatalogModelEntry {
   defaultReasoningEffort?: string;
   reasoningDiscovery?: string;
   supportedReasoningEfforts?: readonly { reasoningEffort: string; label?: string; description?: string }[];
-  supportedServiceTiers?: readonly string[];
+  /** BB SDK declares `{ id, label?, description? }[]`; strings are also accepted for test fixtures. */
+  supportedServiceTiers?: readonly (string | { id: string; label?: string; description?: string })[];
 }
 
 export type ModelMatch =
@@ -285,12 +286,20 @@ export function resolveReasoning(args: {
     if (requested) {
       const matched = matchFromList(requested, entryEfforts);
       if (matched) return { level: matched };
-      const unverifiable =
-        entry.reasoningDiscovery === "unknown" ||
-        (entry.defaultReasoningEffort !== undefined &&
-          normalizeEffortKey(requested) === normalizeEffortKey(entry.defaultReasoningEffort));
-      if (supportedIds.length === 0 && unverifiable) {
-        return { level: entry.defaultReasoningEffort ?? requested };
+      const matchesDefault =
+        entry.defaultReasoningEffort !== undefined &&
+        normalizeEffortKey(requested) === normalizeEffortKey(entry.defaultReasoningEffort);
+      if (supportedIds.length === 0 && matchesDefault) {
+        return { level: entry.defaultReasoningEffort };
+      }
+      if (supportedIds.length === 0 && entry.reasoningDiscovery === "unknown") {
+        return {
+          level: requested,
+          note:
+            entry.defaultReasoningEffort && requested !== entry.defaultReasoningEffort
+              ? `Reasoning level "${requested}" was not verifiable for ${providerId}/${model ?? entry.model}; passed through.`
+              : undefined,
+        };
       }
       const list = supportedIds.length > 0 ? supportedIds.join(", ") : (entry.defaultReasoningEffort ?? "none");
       throw new Error(
@@ -374,10 +383,16 @@ export function reconcilePermission(args: {
   );
 }
 
+function serviceTierId(entry: string | { id: string }): string {
+  return typeof entry === "string" ? entry : entry.id;
+}
+
 /**
- * Drops an inherited non-default service tier when the target provider or model
- * does not support it, preventing BB spawn validation failures (including
- * same-provider `-fast` models with `supportedServiceTiers: []`).
+ * Adjusts an inherited non-default service tier when the target provider or
+ * model does not support it. When the provider supports tiers (e.g. Codex) but
+ * the selected model does not (e.g. a `-fast` model), returns explicit `"default"`
+ * so BB does not re-apply a project-level `fast` default; when the provider
+ * itself does not support tiers (e.g. Pi/FX), returns `null` so the field is omitted.
  */
 export function reconcileServiceTier(args: {
   inherited: string | null | undefined;
@@ -387,22 +402,24 @@ export function reconcileServiceTier(args: {
   model?: string;
 }): { tier: string | null; note?: string } {
   const { inherited, provider, entry, providerId, model } = args;
+  const providerSupportsTiers = provider?.capabilities?.supportsServiceTier !== false;
   if (!inherited || inherited === "default") {
     return { tier: inherited ?? null };
   }
-  if (provider?.capabilities?.supportsServiceTier === false) {
+  if (!providerSupportsTiers) {
     return {
       tier: null,
       note: `Dropped service tier "${inherited}": ${providerId} does not support service tiers.`,
     };
   }
   if (entry && Array.isArray(entry.supportedServiceTiers)) {
-    if (entry.supportedServiceTiers.includes(inherited)) {
+    const ids = entry.supportedServiceTiers.map(serviceTierId);
+    if (ids.includes(inherited)) {
       return { tier: inherited };
     }
     return {
-      tier: null,
-      note: `Dropped service tier "${inherited}": ${providerId}/${model ?? entry.model} does not support it.`,
+      tier: "default",
+      note: `Reset service tier from "${inherited}" to "default": ${providerId}/${model ?? entry.model} does not support it.`,
     };
   }
   if (provider && Array.isArray(provider.serviceTiers) && provider.serviceTiers.length > 0) {
@@ -410,8 +427,8 @@ export function reconcileServiceTier(args: {
       return { tier: inherited };
     }
     return {
-      tier: null,
-      note: `Dropped service tier "${inherited}": ${providerId} does not list that tier.`,
+      tier: "default",
+      note: `Reset service tier from "${inherited}" to "default": ${providerId} does not list that tier.`,
     };
   }
   return { tier: inherited };
@@ -419,7 +436,34 @@ export function reconcileServiceTier(args: {
 
 const ABSOLUTE_PATH_RE = /^(?:\/|[A-Za-z]:[\\/])/;
 const SHA_RE = /^[0-9a-f]{7,64}$/i;
-const BAD_REF_RE = /[\s~^:?*[\]\\]|\.\.|@\{|^[-/]|\/$|\.lock$|\/\//;
+const GIT_BRANCH_FORBIDDEN_RE = /[\u0000-\u001F\u007F~^:?*[\]\\]/;
+const GIT_BRANCH_WHITESPACE_RE = /\s/;
+const GIT_RESERVED_BRANCH_NAMES = new Set(["HEAD", "FETCH_HEAD", "ORIG_HEAD", "MERGE_HEAD", "CHERRY_PICK_HEAD"]);
+
+/** Mirrors BB core's `isValidGitBranchName` rules so invalid refs fail before queueing or spawning. */
+export function isValidGitBranchName(name: string): boolean {
+  if (
+    name.length === 0 ||
+    name.trim().length === 0 ||
+    name.startsWith("-") ||
+    name.startsWith("/") ||
+    name === "@" ||
+    GIT_RESERVED_BRANCH_NAMES.has(name) ||
+    GIT_BRANCH_FORBIDDEN_RE.test(name) ||
+    GIT_BRANCH_WHITESPACE_RE.test(name) ||
+    name.includes("..") ||
+    name.includes("@{") ||
+    name.includes("//") ||
+    name.endsWith("/") ||
+    name.endsWith(".")
+  ) {
+    return false;
+  }
+  const components = name.split("/");
+  return components.every(
+    component => component.length > 0 && !component.startsWith(".") && !component.endsWith(".lock"),
+  );
+}
 
 export function normalizeDirectoryPath(raw: string): string {
   const trimmed = raw.trim();
@@ -462,7 +506,7 @@ export function validateWorkspaceInput(input: {
           "baseBranch takes a branch name; BB worktrees cannot start from a commit. Create a branch at that commit or pass a prepared checkout as directory.",
         );
       }
-      if (BAD_REF_RE.test(ref)) {
+      if (!isValidGitBranchName(ref)) {
         throw new Error(`Invalid baseBranch "${ref}": pass a valid Git branch name.`);
       }
       return { mode: "worktree", baseBranch: ref };

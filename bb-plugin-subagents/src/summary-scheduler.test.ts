@@ -47,6 +47,8 @@ function makeRun(overrides: Partial<Run> = {}): Run {
       path: null,
       branchName: null,
       releasedAt: null,
+      releasePending: false,
+      retentionDeferredAt: null,
     },
     launch: null,
     pendingResume: null,

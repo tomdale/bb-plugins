@@ -158,6 +158,19 @@ async function mapWithConcurrency<T>(
   await Promise.all(runners);
 }
 
+const isPluginHeld = (heldBy: unknown): boolean =>
+  typeof heldBy === "string" && heldBy.startsWith("plugin:");
+
+const batchMemberOutcomeFor = (
+  run: Run,
+): "completed" | "failed" | "timed-out" | "killed" | "detached" => {
+  if (run.control !== "agent") return "detached";
+  if (run.status === "completed") return "completed";
+  if (run.status === "failed") return "failed";
+  if (run.status === "timed-out") return "timed-out";
+  return "killed";
+};
+
 function spawnEnvironmentFor(target: LaunchTarget) {
   switch (target.type) {
     case "reuse":
@@ -372,11 +385,26 @@ export class Subagents {
       `(json_extract(data, '$.rootThreadId') = ? OR json_extract(data, '$.ownerThreadId') = ? OR json_extract(data, '$.deliveredTo') = ?)
          AND json_extract(data, '$.state') NOT IN ('open', 'ready')`,
       [threadId, threadId, threadId],
-      50,
+      200,
     );
-    const batches: BatchSummary[] = [...openOrReadyBatches, ...closedBatches].map(batch =>
-      batchSummarySchema.parse(batch),
-    );
+    const batches: BatchSummary[] = [...openOrReadyBatches, ...closedBatches].map(batch => {
+      const members = batch.memberIds
+        .map(memberId => {
+          try {
+            const member = this.get(memberId);
+            return {
+              id: member.id,
+              threadId: member.threadId,
+              status: member.status,
+              control: member.control,
+            };
+          } catch {
+            return null;
+          }
+        })
+        .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+      return batchSummarySchema.parse({ ...batch, members });
+    });
 
     return { runs, batches };
   }
@@ -385,7 +413,11 @@ export class Subagents {
     const updatedSummary = run.statusSummary
       ? run.statusSummary
       : extractOneSentenceSummary(run.output || run.error || run.task, run.title);
-    if (run.providerId && run.model && run.reasoningLevel) {
+    // Once a run with `launch` has its provider and model set, a null `reasoningLevel` was intentionally omitted.
+    if (
+      (run.providerId && run.model && run.reasoningLevel) ||
+      (run.launch !== null && run.providerId && run.model)
+    ) {
       if (updatedSummary === run.statusSummary) return run;
       return this.patchMissingFields(run, { statusSummary: updatedSummary });
     }
@@ -396,13 +428,17 @@ export class Subagents {
     let model = run.model;
     let reasoningLevel = run.reasoningLevel;
     for (const candidateId of candidates) {
-      if (!providerId) {
-        try {
-          const thread = await this.bb.sdk.threads.get({ threadId: candidateId });
-          if (thread?.providerId) providerId = thread.providerId;
-        } catch {
-          // Try next candidate thread.
-        }
+      let candidateProviderId: string | null = null;
+      try {
+        const thread = await this.bb.sdk.threads.get({ threadId: candidateId });
+        candidateProviderId = thread?.providerId ?? null;
+        if (!providerId && candidateProviderId) providerId = candidateProviderId;
+      } catch {
+        // Try next candidate thread.
+      }
+      // Never copy model or reasoning defaults from a thread using a different provider (or when target provider is known and candidate's provider is unknown).
+      if (providerId && candidateId !== run.threadId && candidateProviderId !== providerId) {
+        continue;
       }
       if (!model || !reasoningLevel) {
         try {
@@ -720,14 +756,25 @@ export class Subagents {
         killed: 0,
         detached: 0,
       };
-      for (const member of members) {
-        if (member.control !== "agent") counts.detached += 1;
-        else if (isWorking(member)) counts.working += 1;
-        else if (member.status === "queued") counts.queued += 1;
-        else if (member.status === "completed") counts.completed += 1;
-        else if (member.status === "failed") counts.failed += 1;
-        else if (member.status === "timed-out") counts.timedOut += 1;
-        else counts.killed += 1;
+      if (batch.state !== "open" && batch.memberOutcomes) {
+        for (const memberId of batch.memberIds) {
+          const outcome = batch.memberOutcomes[memberId];
+          if (outcome === "detached") counts.detached += 1;
+          else if (outcome === "completed") counts.completed += 1;
+          else if (outcome === "failed") counts.failed += 1;
+          else if (outcome === "timed-out") counts.timedOut += 1;
+          else if (outcome === "killed") counts.killed += 1;
+        }
+      } else {
+        for (const member of members) {
+          if (member.control !== "agent") counts.detached += 1;
+          else if (isWorking(member)) counts.working += 1;
+          else if (member.status === "queued") counts.queued += 1;
+          else if (member.status === "completed") counts.completed += 1;
+          else if (member.status === "failed") counts.failed += 1;
+          else if (member.status === "timed-out") counts.timedOut += 1;
+          else counts.killed += 1;
+        }
       }
       return {
         batch: {
@@ -814,7 +861,7 @@ export class Subagents {
 
     let catalog:
       | {
-          modelLoadError: { code?: string; message?: string } | string | null;
+          modelLoadError: { code?: string; detail?: string | null; message?: string } | string | null;
           models: CatalogModelEntry[];
           selectedOnlyModels: CatalogModelEntry[];
           permissionCeiling?: string | null;
@@ -829,7 +876,7 @@ export class Subagents {
           ...(preferCached ? { preferCached: true } : {}),
           ...(sameProvider && defaults.model ? { selectedModel: defaults.model } : {}),
         } as Parameters<BbPluginApi["sdk"]["providers"]["models"]>[0])) as unknown as {
-          modelLoadError: { code?: string; message?: string } | string | null;
+          modelLoadError: { code?: string; detail?: string | null; message?: string } | string | null;
           models?: CatalogModelEntry[];
           selectedOnlyModels?: CatalogModelEntry[];
           permissionCeiling?: string | null;
@@ -842,7 +889,12 @@ export class Subagents {
         };
       } catch (cause) {
         this.bb.log.warn(`Subagent model catalog (${targetProviderId}): ${String(cause)}`);
-        return null;
+        return {
+          modelLoadError: { code: "failed", detail: String(cause) },
+          models: [],
+          selectedOnlyModels: [],
+          permissionCeiling: null,
+        };
       }
     };
 
@@ -850,12 +902,14 @@ export class Subagents {
       catalog = await fetchCatalog(true);
     }
 
-    // Handle cross-provider catalog load failures explicitly.
+    // Handle cross-provider catalog load failures (both returned `modelLoadError` and thrown RPC errors) uniformly.
     if (!sameProvider && catalog && catalog.modelLoadError !== null) {
       const errObj =
-        typeof catalog.modelLoadError === "object" ? catalog.modelLoadError : { code: "failed", message: String(catalog.modelLoadError) };
+        typeof catalog.modelLoadError === "object"
+          ? catalog.modelLoadError
+          : { code: "failed", detail: String(catalog.modelLoadError) };
       const code = errObj.code ?? "failed";
-      const detail = errObj.message ?? code;
+      const detail = errObj.detail ?? errObj.message ?? code;
       if (code === "auth_required" || code === "missing_executable" || code === "provider_unavailable") {
         throw new Error(`Provider ${targetProviderId} cannot run (${code}): ${detail}`);
       }
@@ -1038,6 +1092,8 @@ export class Subagents {
           path: null,
           branchName: null,
           releasedAt: null,
+          releasePending: false,
+          retentionDeferredAt: null,
         },
         warnings: [],
       };
@@ -1052,6 +1108,8 @@ export class Subagents {
       path: string | null;
       branchName: string | null;
       isGitRepo?: boolean;
+      isWorktree?: boolean;
+      managed?: boolean;
       status: string;
       lifecycle?: { phase?: string } | null;
       hostLifecycle?: string | null;
@@ -1068,32 +1126,46 @@ export class Subagents {
     const warnings: string[] = [];
 
     if (validated.mode === "directory") {
-      const requestedPath = validated.path;
-      if (anchor.path && requestedPath === anchor.path.replace(/[\\/]+$/, "")) {
+      // Use `hosts.directory` (which calls `fs.stat` + `realpath`) so nonexistent paths and non-directories fail
+      // and symlinked ancestors resolve to the canonical path before environment matching.
+      let canonicalPath = validated.path;
+      const hostsDirectory = this.bb.sdk.hosts?.directory;
+      if (typeof hostsDirectory === "function") {
+        try {
+          const dirResult = (await hostsDirectory({
+            hostId: anchor.hostId,
+            path: validated.path,
+          })) as { directory?: string };
+          if (typeof dirResult?.directory === "string" && dirResult.directory.trim()) {
+            canonicalPath = dirResult.directory.replace(/[\\/]+$/, "") || dirResult.directory;
+          }
+        } catch (cause) {
+          throw new Error(`Directory not found or unreadable on this thread's machine: ${validated.path} (${String(cause)}).`);
+        }
+      }
+
+      const anchorPath = anchor.path ? anchor.path.replace(/[\\/]+$/, "") || anchor.path : null;
+      if (anchorPath && canonicalPath === anchorPath) {
         warnings.push("directory is this thread's own checkout; the worker shares its files.");
         return {
           target: { type: "reuse", environmentId: owner.environmentId },
           workspace: {
             mode: "shared",
-            requestedPath,
+            requestedPath: canonicalPath,
             baseBranch: null,
             hostId: anchor.hostId,
             environmentId: owner.environmentId,
             path: anchor.path,
             branchName: anchor.branchName ?? null,
             releasedAt: null,
+            releasePending: false,
+            retentionDeferredAt: null,
           },
           warnings,
         };
       }
-      if (anchor.path && isPathInside(anchor.path, requestedPath)) {
+      if (anchorPath && isPathInside(anchorPath, canonicalPath)) {
         warnings.push("directory is inside this thread's checkout; the worker shares those files.");
-      }
-
-      try {
-        await this.bb.sdk.files.list({ hostId: anchor.hostId, path: requestedPath, limit: 1 });
-      } catch {
-        throw new Error(`Directory not found on this thread's machine: ${requestedPath}.`);
       }
 
       type EnvSummary = {
@@ -1103,67 +1175,73 @@ export class Subagents {
         branchName: string | null;
         status: string;
         lifecycle?: { phase?: string } | null;
-        heldBy?: { kind?: string } | null;
+        heldBy?: unknown;
       };
       const isReusable = (env: EnvSummary) =>
         env.status === "ready" &&
         (!env.lifecycle?.phase || env.lifecycle.phase === "active") &&
-        env.heldBy?.kind !== "plugin";
+        !isPluginHeld(env.heldBy);
 
-      let matched: EnvSummary | undefined;
-      try {
-        const sameProject = (await this.bb.sdk.environments.list({
-          projectId: owner.projectId,
-          hostId: anchor.hostId,
-          path: requestedPath,
-          limit: 20,
-        } as Parameters<BbPluginApi["sdk"]["environments"]["list"]>[0])) as unknown as EnvSummary[];
-        matched = sameProject.find(isReusable);
-      } catch {
-        matched = undefined;
-      }
+      const sameProject = (await this.bb.sdk.environments.list({
+        projectId: owner.projectId,
+        hostId: anchor.hostId,
+        path: canonicalPath,
+        limit: 20,
+      } as Parameters<BbPluginApi["sdk"]["environments"]["list"]>[0])) as unknown as EnvSummary[];
+      const matched = sameProject.find(isReusable);
 
       if (matched) {
         return {
           target: { type: "reuse", environmentId: matched.id },
           workspace: {
             mode: "directory",
-            requestedPath,
+            requestedPath: canonicalPath,
             baseBranch: null,
             hostId: anchor.hostId,
             environmentId: matched.id,
-            path: matched.path ?? requestedPath,
+            path: matched.path ?? canonicalPath,
             branchName: matched.branchName ?? null,
             releasedAt: null,
+            releasePending: false,
+            retentionDeferredAt: null,
           },
           warnings,
         };
       }
 
-      try {
-        const anyProject = (await this.bb.sdk.environments.list({
-          hostId: anchor.hostId,
-          path: requestedPath,
-          limit: 20,
-        } as Parameters<BbPluginApi["sdk"]["environments"]["list"]>[0])) as unknown as EnvSummary[];
-        if (anyProject.some(env => env.projectId !== owner.projectId && (!env.lifecycle?.phase || env.lifecycle.phase === "active"))) {
-          throw new Error("That directory belongs to another project's environment; subagents stay in this thread's project.");
-        }
-      } catch (cause) {
-        if (cause instanceof Error && cause.message.includes("another project's environment")) throw cause;
+      const anyProject = (await this.bb.sdk.environments.list({
+        hostId: anchor.hostId,
+        path: canonicalPath,
+        limit: 20,
+      } as Parameters<BbPluginApi["sdk"]["environments"]["list"]>[0])) as unknown as EnvSummary[];
+      if (
+        anyProject.some(
+          env =>
+            env.projectId !== owner.projectId &&
+            (!env.lifecycle?.phase || env.lifecycle.phase === "active"),
+        )
+      ) {
+        throw new Error(
+          "That directory belongs to another project's environment; subagents stay in this thread's project.",
+        );
+      }
+      if (sameProject.some(env => (!env.lifecycle?.phase || env.lifecycle.phase === "active") && isPluginHeld(env.heldBy))) {
+        throw new Error("That directory is currently held by another plugin environment and cannot be reused.");
       }
 
       return {
-        target: { type: "directory", hostId: anchor.hostId, path: requestedPath },
+        target: { type: "directory", hostId: anchor.hostId, path: canonicalPath },
         workspace: {
           mode: "directory",
-          requestedPath,
+          requestedPath: canonicalPath,
           baseBranch: null,
           hostId: anchor.hostId,
           environmentId: null,
-          path: requestedPath,
+          path: canonicalPath,
           branchName: null,
           releasedAt: null,
+          releasePending: false,
+          retentionDeferredAt: null,
         },
         warnings,
       };
@@ -1173,31 +1251,45 @@ export class Subagents {
     if (!anchor.isGitRepo) {
       throw new Error("Worktrees need a Git checkout; pass directory for a member repository.");
     }
+
+    // Verify a directory-routed worker isn't sitting in a different Git repository from the project's worktree source.
+    if (anchor.managed === false && !anchor.isWorktree && anchor.path) {
+      try {
+        const project = (await this.bb.sdk.projects.get({ projectId: owner.projectId })) as unknown as {
+          path?: string | null;
+          checkoutPath?: string | null;
+          checkouts?: readonly { hostId?: string; path?: string | null }[];
+        };
+        const projectHostPath =
+          project.checkouts?.find(c => c.hostId === anchor.hostId)?.path ??
+          project.checkoutPath ??
+          project.path ??
+          null;
+        const normAnchor = anchor.path.replace(/[\\/]+$/, "");
+        const normProject = projectHostPath ? projectHostPath.replace(/[\\/]+$/, "") : null;
+        if (normProject && normAnchor !== normProject && !isPathInside(normProject, normAnchor)) {
+          throw new Error(
+            "Worktrees always branch from the project's main repository, which differs from this worker's directory. Pass a prepared checkout as directory instead.",
+          );
+        }
+      } catch (cause) {
+        if (cause instanceof Error && cause.message.includes("Worktrees always branch from the project's main repository")) {
+          throw cause;
+        }
+      }
+    }
+
     const baseBranch = validated.baseBranch ?? anchor.branchName?.trim() ?? null;
     if (!baseBranch) {
       throw new Error("This thread's checkout has a detached HEAD; pass baseBranch.");
     }
 
-    // Best-effort warning if the parent's checkout has uncommitted changes.
-    try {
-      const gitStatus = (await this.bb.sdk.plugins.callRpc({
-        pluginId: "bb--git",
-        method: "status",
-        input: { environmentId: anchor.id },
-        outputSchema: { parse: (v: unknown) => v } as never,
-        signal: AbortSignal.timeout(1_500),
-      })) as { dirty?: boolean; files?: unknown[]; changedFiles?: unknown[] } | null;
-      const dirty =
-        Boolean(gitStatus?.dirty) ||
-        (Array.isArray(gitStatus?.files) && gitStatus.files.length > 0) ||
-        (Array.isArray(gitStatus?.changedFiles) && gitStatus.changedFiles.length > 0);
-      if (dirty) {
-        warnings.push(
-          `This checkout has uncommitted changes; the worktree starts from the last commit on ${baseBranch} and does not include them.`,
-        );
-      }
-    } catch {
-      // Optional best-effort warning only.
+    // Best-effort warning using bb--git's actual `workspaceStatus` RPC contract.
+    const dirtyState = await this.checkWorktreeClean(anchor.id);
+    if (dirtyState === "dirty") {
+      warnings.push(
+        `This checkout has uncommitted changes; the worktree starts from the last commit on ${baseBranch} and does not include them.`,
+      );
     }
 
     return {
@@ -1211,9 +1303,62 @@ export class Subagents {
         path: null,
         branchName: null,
         releasedAt: null,
+        releasePending: false,
+        retentionDeferredAt: null,
       },
       warnings,
     };
+  }
+
+  /**
+   * Verifies via `bb--git` (`workspaceStatus` + `otherRepoChanges`) whether an
+   * environment has a provably clean working tree with zero modified or untracked files.
+   */
+  private async checkWorktreeClean(environmentId: string | null): Promise<"clean" | "dirty" | "unreadable"> {
+    if (!environmentId) return "unreadable";
+    try {
+      const status = (await this.bb.sdk.plugins.callRpc({
+        pluginId: "bb--git",
+        method: "workspaceStatus",
+        input: { environmentId },
+        outputSchema: { parse: (v: unknown) => v } as never,
+        signal: AbortSignal.timeout(2_000),
+      })) as {
+        outcome?: string;
+        workspace?: { workingTree?: { hasUncommittedChanges?: boolean; fileCount?: number; state?: string } };
+      } | null;
+
+      if (!status || status.outcome !== "available" || !status.workspace?.workingTree) {
+        return "unreadable";
+      }
+      const wt = status.workspace.workingTree;
+      if (wt.hasUncommittedChanges || (typeof wt.fileCount === "number" && wt.fileCount > 0)) {
+        return "dirty";
+      }
+      if (wt.state === "untracked" || wt.state === "dirty_uncommitted" || wt.state === "dirty_and_committed_unmerged") {
+        return "dirty";
+      }
+
+      // Also check nested/other repositories in the environment when `otherRepoChanges` is available.
+      try {
+        const other = (await this.bb.sdk.plugins.callRpc({
+          pluginId: "bb--git",
+          method: "otherRepoChanges",
+          input: { keys: [environmentId] },
+          outputSchema: { parse: (v: unknown) => v } as never,
+          signal: AbortSignal.timeout(2_000),
+        })) as Record<string, { repos?: { tally?: { filesCount?: number } }[] | null }> | null;
+        const row = other?.[environmentId];
+        if (row?.repos && row.repos.some(repo => (repo.tally?.filesCount ?? 0) > 0)) {
+          return "dirty";
+        }
+      } catch {
+        // Ignore if `otherRepoChanges` is not implemented on an older `bb--git` build.
+      }
+      return "clean";
+    } catch {
+      return "unreadable";
+    }
   }
 
   /** Deadline fields for a budget of `timeoutMs` starting at `startedAt`; null means unlimited. */
@@ -1338,26 +1483,9 @@ export class Subagents {
   private enqueueMany(runs: readonly Run[], settings: SettingsValue, batch?: Batch): Run[] {
     if (runs.length === 0) return [];
     const rootThreadId = runs[0]!.rootThreadId;
-    const runIds = new Set(runs.map(r => r.id));
 
     const claimed = this.db
       .transaction(() => {
-        const workingCount = this.workingForRoot(rootThreadId).length;
-        const freeSlots = Math.max(0, settings.maxConcurrent - workingCount);
-        const existingQueued = this.db
-          .prepare(
-            `SELECT id FROM runs
-             WHERE json_extract(data, '$.rootThreadId') = ?
-               AND json_extract(data, '$.control') = 'agent'
-               AND json_extract(data, '$.status') = 'queued'`,
-          )
-          .all(rootThreadId) as { id: string }[];
-        const otherQueued = existingQueued.filter(row => !runIds.has(row.id)).length;
-        const netQueuedAfterClaim = otherQueued + Math.max(0, runs.length - freeSlots);
-        if (otherQueued >= MAX_QUEUED_PER_ROOT || netQueuedAfterClaim > MAX_QUEUED_PER_ROOT) {
-          throw new Error(`Subagent queue for this thread is full (${MAX_QUEUED_PER_ROOT} waiting).`);
-        }
-
         if (batch) {
           this.saveBatch(batch, { publish: false });
         }
@@ -1369,7 +1497,23 @@ export class Subagents {
           }
           this.save(run, { publish: false });
         }
-        return this.claimInTx(rootThreadId, settings);
+        const admitted = this.claimInTx(rootThreadId, settings);
+
+        // Enforce queue limit AFTER admission (accounting for free and deadlock-escape slots); throwing rolls back atomically.
+        const remainingQueued = (
+          this.db
+            .prepare(
+              `SELECT count(*) AS count FROM runs
+               WHERE json_extract(data, '$.rootThreadId') = ?
+                 AND json_extract(data, '$.control') = 'agent'
+                 AND json_extract(data, '$.status') = 'queued'`,
+            )
+            .get(rootThreadId) as { count: number }
+        ).count;
+        if (remainingQueued > MAX_QUEUED_PER_ROOT) {
+          throw new Error(`Subagent queue for this thread is full (${MAX_QUEUED_PER_ROOT} waiting).`);
+        }
+        return admitted;
       })
       .immediate();
 
@@ -1510,8 +1654,13 @@ export class Subagents {
     const members = batch.memberIds.map(id => this.get(id));
     if (!members.every(batchTerminal)) return false;
     const { text, digest } = batchEnvelope(batch, members, { retentionHours });
+    const memberOutcomes: Record<string, "completed" | "failed" | "timed-out" | "killed" | "detached"> = {};
+    for (const member of members) {
+      memberOutcomes[member.id] = batchMemberOutcomeFor(member);
+    }
     batch.state = "ready";
     batch.readyAt = Date.now();
+    batch.memberOutcomes = memberOutcomes;
     batch.envelope = text;
     batch.envelopeDigest = digest;
     this.saveBatch(batch, { publish: false });
@@ -1557,16 +1706,33 @@ export class Subagents {
         this.saveBatch(batch);
         return;
       }
+      // Persist `deliveredTo` BEFORE `threads.send` so Workstreams' synchronous `message.dispatch` provenance check sees it.
+      batch.deliveredTo = target;
       batch.deliveryAttempts += 1;
+      this.saveBatch(batch, { publish: false });
       try {
-        await this.bb.sdk.threads.send({
+        const sent = await this.bb.sdk.threads.send({
           threadId: target,
           mode: "auto",
           input: [{ type: "text", text: batch.envelope, mentions: [] }],
         });
+        // If BB queued the batch report onto an active nested worker, record its exact queued row ID on that worker.
+        if (sent && typeof sent === "object" && "delivery" in sent && sent.delivery === "queued" && sent.queuedMessage?.id) {
+          const targetRun = this.byThread(target);
+          if (targetRun && targetRun.control === "agent" && isWorking(targetRun) && !targetRun.settling) {
+            await this.serial(targetRun.id, async () => {
+              const fresh = this.get(targetRun.id);
+              if (fresh.control === "agent" && isWorking(fresh) && !fresh.settling) {
+                fresh.awaitingDispatch = sent.queuedMessage!.id;
+                fresh.awaitingDispatchKind = "batch-report";
+                fresh.lifecycleRevision += 1;
+                this.save(fresh);
+              }
+            });
+          }
+        }
         batch.state = "delivered";
         batch.deliveredAt = Date.now();
-        batch.deliveredTo = target;
         batch.envelope = null;
         batch.lastError = null;
         this.saveBatch(batch);
@@ -1767,6 +1933,7 @@ export class Subagents {
       readyAt: null,
       deliveredAt: null,
       deliveredTo: null,
+      memberOutcomes: null,
       envelope: null,
       envelopeDigest: null,
       deliveryAttempts: 0,
@@ -1803,29 +1970,101 @@ export class Subagents {
     });
   }
 
-  /** Re-validates a queued `reuse` target before spawning, falling back to `directory` when a reused directory env retired. */
+  /**
+   * Re-validates a queued `reuse` or `directory` target at admission time using
+   * real SDK `heldBy` strings and `hosts.directory`.
+   */
   private async revalidateTarget(run: Run, target: LaunchTarget): Promise<LaunchTarget> {
+    if (target.type === "directory") {
+      const hostsDirectory = this.bb.sdk.hosts?.directory;
+      let canonicalPath = target.path;
+      if (typeof hostsDirectory === "function") {
+        try {
+          const dirResult = (await hostsDirectory({ hostId: target.hostId, path: target.path })) as {
+            directory?: string;
+          };
+          if (typeof dirResult?.directory === "string" && dirResult.directory.trim()) {
+            canonicalPath = dirResult.directory.replace(/[\\/]+$/, "") || dirResult.directory;
+          }
+        } catch (cause) {
+          throw new Error(`Directory no longer available on host: ${target.path} (${String(cause)}).`);
+        }
+      }
+      if (run.launch?.projectId) {
+        try {
+          const envs = (await this.bb.sdk.environments.list({
+            hostId: target.hostId,
+            path: canonicalPath,
+            limit: 20,
+          } as Parameters<BbPluginApi["sdk"]["environments"]["list"]>[0])) as unknown as {
+            id: string;
+            projectId: string;
+            status: string;
+            lifecycle?: { phase?: string } | null;
+            heldBy?: unknown;
+          }[];
+          const activeEnvs = envs.filter(e => !e.lifecycle?.phase || e.lifecycle.phase === "active");
+          if (activeEnvs.some(e => e.projectId !== run.launch!.projectId)) {
+            throw new Error("That directory now belongs to another project's environment.");
+          }
+          const reusable = activeEnvs.find(
+            e => e.projectId === run.launch!.projectId && e.status === "ready" && !isPluginHeld(e.heldBy),
+          );
+          if (reusable) {
+            return { type: "reuse", environmentId: reusable.id };
+          }
+          if (activeEnvs.some(e => isPluginHeld(e.heldBy))) {
+            throw new Error("That directory is held by another plugin environment.");
+          }
+        } catch (cause) {
+          if (
+            cause instanceof Error &&
+            (cause.message.includes("another project") || cause.message.includes("held by another plugin"))
+          ) {
+            throw cause;
+          }
+        }
+      }
+      return { type: "directory", hostId: target.hostId, path: canonicalPath };
+    }
+
     if (target.type !== "reuse") return target;
     try {
       const env = (await this.bb.sdk.environments.get({ environmentId: target.environmentId })) as unknown as {
         status?: string;
         lifecycle?: { phase?: string } | null;
-        heldBy?: { kind?: string } | null;
+        heldBy?: unknown;
       };
       const gone =
         (env.status && env.status !== "ready" && env.status !== "active") ||
         (env.lifecycle?.phase && env.lifecycle.phase !== "active") ||
-        env.heldBy?.kind === "plugin";
+        isPluginHeld(env.heldBy);
       if (!gone) return target;
       if (run.workspace.mode === "directory" && run.workspace.requestedPath && run.workspace.hostId) {
-        return { type: "directory", hostId: run.workspace.hostId, path: run.workspace.requestedPath };
+        return this.revalidateTarget(run, {
+          type: "directory",
+          hostId: run.workspace.hostId,
+          path: run.workspace.requestedPath,
+        });
       }
       throw new Error("The original environment is gone.");
     } catch (cause) {
-      if (cause instanceof Error && cause.message === "The original environment is gone.") throw cause;
+      if (
+        cause instanceof Error &&
+        (cause.message === "The original environment is gone." ||
+          cause.message.includes("Directory no longer available") ||
+          cause.message.includes("another project") ||
+          cause.message.includes("held by another plugin"))
+      ) {
+        throw cause;
+      }
       if (isNotFoundError(cause)) {
         if (run.workspace.mode === "directory" && run.workspace.requestedPath && run.workspace.hostId) {
-          return { type: "directory", hostId: run.workspace.hostId, path: run.workspace.requestedPath };
+          return this.revalidateTarget(run, {
+            type: "directory",
+            hostId: run.workspace.hostId,
+            path: run.workspace.requestedPath,
+          });
         }
         throw new Error("The original environment is gone.");
       }
@@ -1846,12 +2085,14 @@ export class Subagents {
       }
     }
     if (!envId) return;
+    const envChanged = run.workspace.environmentId !== envId;
     let changed = false;
-    if (run.workspace.environmentId !== envId) {
+    if (envChanged) {
       run.workspace.environmentId = envId;
       changed = true;
     }
-    if (!run.workspace.path || (run.workspace.mode === "worktree" && !run.workspace.branchName)) {
+    // Always refresh path/branchName when `environmentId` changes (e.g. after worktree restore or directory switch).
+    if (envChanged || !run.workspace.path || (run.workspace.mode === "worktree" && !run.workspace.branchName)) {
       try {
         const env = (await this.bb.sdk.environments.get({ environmentId: envId })) as unknown as {
           hostId?: string | null;
@@ -1862,12 +2103,12 @@ export class Subagents {
           run.workspace.hostId = env.hostId;
           changed = true;
         }
-        if (env.path && run.workspace.path !== env.path) {
-          run.workspace.path = env.path;
+        if (env.path !== undefined && env.path !== run.workspace.path) {
+          run.workspace.path = env.path ?? null;
           changed = true;
         }
-        if (env.branchName && run.workspace.branchName !== env.branchName) {
-          run.workspace.branchName = env.branchName;
+        if (env.branchName !== undefined && env.branchName !== run.workspace.branchName) {
+          run.workspace.branchName = env.branchName ?? null;
           changed = true;
         }
       } catch {
@@ -1999,7 +2240,12 @@ export class Subagents {
     run.continuation = null;
     run.restatementRequested = false;
     run.summaryFingerprint = null;
-    if (wasRestored) run.workspace.releasedAt = null;
+    // Clear release/retention state whenever a worktree run successfully resumes (restored OR unarchived within grace).
+    if (run.workspace.mode === "worktree") {
+      run.workspace.releasedAt = null;
+      run.workspace.releasePending = false;
+      run.workspace.retentionDeferredAt = null;
+    }
     run.lifecycleRevision += 1;
 
     if (sent && sent.delivery === "queued" && sent.queuedMessage?.id) {
@@ -2165,11 +2411,17 @@ export class Subagents {
     if (run.workspace.mode !== "worktree") {
       throw new Error("removeWorktree applies only to worktree subagents.");
     }
-    if (run.workspace.releasedAt !== null) return run;
-    run.workspace.releasedAt = Date.now();
+    if (run.workspace.releasedAt !== null && !run.workspace.releasePending) return run;
+    // Persist retryable release intent BEFORE archive; only stamp `releasedAt` once cleanup succeeds.
+    run.workspace.releasePending = true;
+    run.cleanupPending = true;
     run.lifecycleRevision += 1;
     this.save(run);
     await this.cleanup(run, { forceArchive: true });
+    run.workspace.releasedAt = Date.now();
+    run.workspace.releasePending = false;
+    run.lifecycleRevision += 1;
+    this.save(run);
     return this.get(run.id);
   }
 
@@ -2199,14 +2451,39 @@ export class Subagents {
         ) {
           return;
         }
-        await this.releaseWorktree(fresh);
+        if (fresh.workspace.releasePending) {
+          await this.releaseWorktree(fresh);
+          return;
+        }
+        // Never automatically discard a worktree without a verified clean working tree.
+        const cleanliness = await this.checkWorktreeClean(fresh.workspace.environmentId);
+        if (cleanliness === "clean") {
+          await this.releaseWorktree(fresh);
+          return;
+        }
+        if (fresh.workspace.retentionDeferredAt === null) {
+          fresh.workspace.retentionDeferredAt = Date.now();
+          fresh.lifecycleRevision += 1;
+          const loc = fresh.workspace.path ?? fresh.workspace.environmentId ?? "its worktree";
+          const reason =
+            cleanliness === "dirty"
+              ? `Worktree ${loc} for subagent ${JSON.stringify(fresh.title)} (${fresh.id}) still has uncommitted changes after ${retentionHours}h, so automatic retention kept it. Inspect or commit its changes, or call subagent_kill({ id: ${JSON.stringify(fresh.id)}, removeWorktree: true }) to discard it.`
+              : `Could not verify clean Git status for worktree ${loc} of subagent ${JSON.stringify(fresh.title)} (${fresh.id}) after ${retentionHours}h, so automatic retention kept it. Call subagent_kill({ id: ${JSON.stringify(fresh.id)}, removeWorktree: true }) to release it explicitly.`;
+          fresh.notifications.push(reason);
+          this.save(fresh);
+          await this.notify(fresh).catch(cause =>
+            this.bb.log.warn(`Subagent dirty-worktree notice ${fresh.id}: ${String(cause)}`),
+          );
+        }
       }).catch(cause => this.bb.log.warn(`Subagent worktree sweep ${candidate.id}: ${String(cause)}`));
     }
   }
 
   /**
    * Resolves a live notification target by checking `ownerThreadId` first, then
-   * walking up the parent chain to `rootThreadId` if an intermediate owner was archived.
+   * walking up the parent chain to `rootThreadId` if an intermediate owner was
+   * archived, deleted, or is a terminal agent-controlled subagent (such as a
+   * stopped-but-unarchived worktree coordinator).
    */
   private async resolveNotificationTarget(
     target: Pick<Run, "ownerThreadId" | "rootThreadId">,
@@ -2215,11 +2492,19 @@ export class Subagents {
     let candidate: string | null = target.ownerThreadId;
     while (candidate && !visited.has(candidate)) {
       visited.add(candidate);
-      const state = await this.checkThreadLiveness(candidate);
-      if (state === "alive") return candidate;
-      if (state === "transient") throw new Error(`Transient error checking notification target ${candidate}.`);
-      const parentRun = this.byThread(candidate);
-      candidate = parentRun ? parentRun.ownerThreadId : candidate !== target.rootThreadId ? target.rootThreadId : null;
+      const ownerRun = this.byThread(candidate);
+      // Skip terminal agent-controlled subagent runs even when their BB thread is still unarchived (retained worktrees).
+      const terminalAgentWorker =
+        ownerRun !== undefined &&
+        ownerRun.control === "agent" &&
+        !isWorking(ownerRun) &&
+        ownerRun.status !== "queued";
+      if (!terminalAgentWorker) {
+        const state = await this.checkThreadLiveness(candidate);
+        if (state === "alive") return candidate;
+        if (state === "transient") throw new Error(`Transient error checking notification target ${candidate}.`);
+      }
+      candidate = ownerRun ? ownerRun.ownerThreadId : candidate !== target.rootThreadId ? target.rootThreadId : null;
     }
     return null;
   }
@@ -2395,10 +2680,11 @@ export class Subagents {
       return false;
     }
     const now = Date.now();
-    // Batch continuations stay alive under the worker's own timeout instead of lapsing at 60s.
+    // Apply elapsed grace ONLY to the same continuation reason and turn; changing from `batch` to `queued-message` starts fresh.
     if (
       run.continuation &&
       run.continuation.turnId === turnId &&
+      run.continuation.reason === expected.reason &&
       expected.reason !== "active" &&
       expected.reason !== "batch" &&
       now - run.continuation.since >= CONTINUATION_GRACE_MS
@@ -2659,6 +2945,93 @@ export class Subagents {
     }
   }
 
+  /**
+   * Advances a run that is still inside `pendingResume` (`queued`, `restoring`,
+   * or `sending`) when a `thread.idle`/`thread.failed` event or reconcile tick
+   * arrives, ensuring a restore's `thread.idle` delivers the resume message
+   * instead of settling on the old turn.
+   */
+  private async advancePendingResumeLocked(
+    run: Run,
+    child: { status: string; archivedAt: number | null; canRestoreEnvironment?: boolean },
+    retentionHours: number,
+    options?: { failed?: string },
+  ): Promise<"handled" | "continue"> {
+    const pending = run.pendingResume;
+    if (!pending || run.status !== "starting" || !run.threadId) return "continue";
+
+    if (pending.phase === "restoring") {
+      if (options?.failed || child.status === "error") {
+        const reason = options?.failed
+          ? `Could not restore the worker's worktree: ${options.failed}`
+          : "Could not restore the worker's worktree.";
+        const delivery = this.db
+          .transaction(() => {
+            run.status = pending.previous;
+            run.error = reason;
+            run.pendingResume = null;
+            run.queuedAt = null;
+            run.queueSeq = null;
+            run.admittedAt = null;
+            run.lifecycleRevision += 1;
+            return this.deliverInTx(
+              run,
+              `Subagent ${JSON.stringify(run.title)} (${run.id}) failed to resume: ${reason}`,
+              retentionHours,
+            );
+          })
+          .immediate();
+        this.publishRunsChanged([run]);
+        this.scheduleDrain(run.rootThreadId);
+        if (delivery.batchId) {
+          if (delivery.batchReady) await this.deliverBatch(delivery.batchId);
+        } else {
+          await this.notify(run);
+        }
+        return "handled";
+      }
+      if (child.status === "pending" || child.status === "starting") return "handled";
+      if (child.status === "idle") {
+        if (child.canRestoreEnvironment) {
+          await this.bb.sdk.threads.restoreEnvironment({ threadId: run.threadId });
+          return "handled";
+        }
+        await this.deliverResumeLocked(run, { inline: false });
+        return "handled";
+      }
+      return "handled";
+    }
+
+    if (pending.phase === "queued" || child.archivedAt) {
+      await this.deliverResumeLocked(run, { inline: false });
+      return "handled";
+    }
+
+    // phase === "sending": check queue first, then whether a new turn started after baselineSeq.
+    let matchingQueueRow: { id: string } | undefined;
+    try {
+      const rows = await this.bb.sdk.threads.queue.list({ threadId: run.threadId });
+      matchingQueueRow = rows.find(row => !isHousekeepingQueueRow(this.bb.pluginId, row));
+    } catch {
+      matchingQueueRow = undefined;
+    }
+    if (matchingQueueRow) {
+      this.applyResumeDelivered(run, { delivery: "queued", queuedMessage: matchingQueueRow }, pending.baselineSeq);
+      return "handled";
+    }
+    const turnStarted = await this.hasTurnStartedAfter(run.threadId, pending.baselineSeq);
+    if (turnStarted === true || child.status === "active" || child.status === "starting") {
+      this.applyResumeDelivered(run, { delivery: "sent" }, pending.baselineSeq);
+      return "continue";
+    }
+    await this.finish(
+      run,
+      "failed",
+      "Interrupted while delivering resume; inspect the transcript before calling subagent_resume again.",
+    );
+    return "handled";
+  }
+
   async settle(threadId: string, failed?: string, lastAssistantText?: string | null) {
     if (this.disposed) return;
     const runId = this.watched.get(threadId);
@@ -2667,10 +3040,20 @@ export class Subagents {
       if (this.disposed) return;
       const run = this.get(runId);
       if (run.control !== "agent" || !isWorking(run) || run.settling) return;
+      // Route restore/sending idle/error events through the resume state machine instead of settling the old turn.
+      if (run.status === "starting" && run.pendingResume && run.threadId) {
+        const settings = await this.settings().catch(() => null);
+        const retentionHours = settings?.worktreeRetentionHours ?? DEFAULT_WORKTREE_RETENTION_HOURS;
+        const child = await this.bb.sdk.threads.get({ threadId: run.threadId });
+        const result = await this.advancePendingResumeLocked(run, child, retentionHours, { failed });
+        if (result === "handled") return;
+      }
+      const fresh = this.get(runId);
+      if (fresh.control !== "agent" || !isWorking(fresh) || fresh.settling) return;
       if (failed) {
-        await this.finish(run, "failed", failed, undefined, lastAssistantText);
+        await this.finish(fresh, "failed", failed, undefined, lastAssistantText);
       } else {
-        await this.settleIdle(run, lastAssistantText, { fromEvent: true });
+        await this.settleIdle(fresh, lastAssistantText, { fromEvent: true });
       }
     });
   }
@@ -2715,6 +3098,9 @@ export class Subagents {
         } else if (run.notifications.length > 0) {
           await this.notify(run);
         }
+        if (wasResume && options?.removeWorktree) {
+          return this.releaseWorktree(this.get(id));
+        }
         return this.get(id);
       }
       if (isWorking(run)) {
@@ -2733,6 +3119,7 @@ export class Subagents {
   async killBatch(caller: string, batchId: string, reason: string, options?: { removeWorktree?: boolean }) {
     const batch = this.getBatch(batchId);
     if (!this.owns(caller, batch)) throw new Error("This subagent batch belongs to another thread.");
+    const isOpen = batch.state === "open";
     const results: Run[] = [];
     for (const memberId of batch.memberIds) {
       const member = this.get(memberId);
@@ -2740,12 +3127,16 @@ export class Subagents {
         results.push(member);
         continue;
       }
-      if (isWorking(member) || member.status === "queued" || (options?.removeWorktree && member.workspace.mode === "worktree")) {
+      const memberActive = isWorking(member) || member.status === "queued";
+      // Never let a closed batch kill a member that was later resumed independently.
+      if (isOpen && memberActive) {
         results.push(
           await this.kill(caller, memberId, reason, {
             removeWorktree: options?.removeWorktree && member.workspace.mode === "worktree" ? true : undefined,
           }),
         );
+      } else if (!memberActive && options?.removeWorktree && member.workspace.mode === "worktree") {
+        results.push(await this.kill(caller, memberId, reason, { removeWorktree: true }));
       } else {
         results.push(member);
       }
@@ -2924,7 +3315,11 @@ export class Subagents {
       return;
     }
     if (!isWorking(run)) {
-      if (run.cleanupPending) await this.cleanup(run);
+      if (run.workspace.releasePending) {
+        await this.releaseWorktree(run);
+      } else if (run.cleanupPending) {
+        await this.cleanup(run);
+      }
       await this.notify(run);
       return;
     }
@@ -3001,74 +3396,8 @@ export class Subagents {
 
     // Drive a resume through `restoring` (released worktree) or crash recovery for `sending`/`queued`.
     if (run.status === "starting" && run.pendingResume) {
-      const pending = run.pendingResume;
-      if (pending.phase === "restoring") {
-        if (child.status === "error") {
-          const delivery = this.db
-            .transaction(() => {
-              run.status = pending.previous;
-              run.error = "Could not restore the worker's worktree.";
-              run.pendingResume = null;
-              run.queuedAt = null;
-              run.queueSeq = null;
-              run.admittedAt = null;
-              run.lifecycleRevision += 1;
-              return this.deliverInTx(
-                run,
-                `Subagent ${JSON.stringify(run.title)} (${run.id}) failed to resume: Could not restore the worker's worktree.`,
-                retentionHours,
-              );
-            })
-            .immediate();
-          this.publishRunsChanged([run]);
-          this.scheduleDrain(run.rootThreadId);
-          if (delivery.batchId) {
-            if (delivery.batchReady) await this.deliverBatch(delivery.batchId);
-          } else {
-            await this.notify(run);
-          }
-          return;
-        }
-        if (child.status === "pending" || child.status === "starting") return;
-        if (child.status === "idle") {
-          if (child.canRestoreEnvironment) {
-            // Crash happened before restoreEnvironment ran; call it again.
-            await this.bb.sdk.threads.restoreEnvironment({ threadId: run.threadId });
-            return;
-          }
-          // Restore finished: deliver the resume message now.
-          await this.deliverResumeLocked(run, { inline: false });
-          return;
-        }
-      }
-
-      if (pending.phase === "queued" || child.archivedAt) {
-        await this.deliverResumeLocked(run, { inline: false });
-        return;
-      }
-      // phase === "sending": check queue first, then whether a new turn started after baselineSeq.
-      let matchingQueueRow: { id: string } | undefined;
-      try {
-        const rows = await this.bb.sdk.threads.queue.list({ threadId: run.threadId });
-        matchingQueueRow = rows.find(row => !isHousekeepingQueueRow(this.bb.pluginId, row));
-      } catch {
-        matchingQueueRow = undefined;
-      }
-      if (matchingQueueRow) {
-        this.applyResumeDelivered(run, { delivery: "queued", queuedMessage: matchingQueueRow }, pending.baselineSeq);
-        return;
-      }
-      const turnStarted = await this.hasTurnStartedAfter(run.threadId, pending.baselineSeq);
-      if (turnStarted === true || child.status === "active" || child.status === "starting") {
-        this.applyResumeDelivered(run, { delivery: "sent" }, pending.baselineSeq);
-      } else {
-        await this.finish(
-          run,
-          "failed",
-          "Interrupted while delivering resume; inspect the transcript before calling subagent_resume again.",
-        );
-        return;
-      }
+      const outcome = await this.advancePendingResumeLocked(run, child, retentionHours);
+      if (outcome === "handled") return;
     }
 
     if (child.archivedAt) {
@@ -3351,14 +3680,15 @@ export class Subagents {
     });
 
     const activeAndPending = this.query(
-      `(json_extract(data, '$.control') = 'agent' AND (json_extract(data, '$.status') IN (${WORKING_SQL}) OR json_extract(data, '$.cleanupPending') = 1 OR json_extract(data, '$.settling') IS NOT NULL)) OR json_array_length(data, '$.notifications') > 0`,
+      `(json_extract(data, '$.control') = 'agent' AND (json_extract(data, '$.status') IN (${WORKING_SQL}) OR json_extract(data, '$.cleanupPending') = 1 OR json_extract(data, '$.workspace.releasePending') = 1 OR json_extract(data, '$.settling') IS NOT NULL)) OR json_array_length(data, '$.notifications') > 0`,
     );
     this.reindex(activeAndPending);
 
     const candidates = activeAndPending.filter(
       run =>
         !this.launching.has(run.id) &&
-        ((run.control === "agent" && (isWorking(run) || run.cleanupPending || Boolean(run.settling))) ||
+        ((run.control === "agent" &&
+          (isWorking(run) || run.cleanupPending || run.workspace.releasePending || Boolean(run.settling))) ||
           run.notifications.length > 0),
     );
     await mapWithConcurrency(candidates, RECONCILE_CONCURRENCY, async run => {

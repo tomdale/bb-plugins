@@ -147,12 +147,14 @@ function RunTree({
   node,
   providers,
   catalogLabels,
+  batchesById,
   positions,
   onSelect,
 }: {
   node: RunTreeNode;
   providers: ProviderDirectory;
   catalogLabels: CatalogModelLabels;
+  batchesById: ReadonlyMap<string, BatchSummary>;
   positions: ReadonlyMap<string, number>;
   onSelect: (id: string) => void;
 }) {
@@ -196,16 +198,14 @@ function RunTree({
       </button>
       {children.length > 0 && (
         <div className="ml-[15px] flex flex-col gap-1 border-l border-border pl-2.5">
-          {children.map(child => (
-            <RunTree
-              key={child.run.id}
-              node={child}
-              providers={providers}
-              catalogLabels={catalogLabels}
-              positions={positions}
-              onSelect={onSelect}
-            />
-          ))}
+          <PanelItemList
+            items={groupBatchNodes(children, batchesById)}
+            providers={providers}
+            catalogLabels={catalogLabels}
+            batchesById={batchesById}
+            positions={positions}
+            onSelect={onSelect}
+          />
         </div>
       )}
     </div>
@@ -229,7 +229,7 @@ function workspaceDisplay(run: Run): { label: string; fullPath: string | null } 
     };
   }
   if (ws.releasedAt !== null) {
-    return { label: "Worktree removed", fullPath };
+    return { label: "Worktree released", fullPath };
   }
   if (ws.branchName) {
     return { label: `Worktree · ${ws.branchName}`, fullPath };
@@ -237,13 +237,17 @@ function workspaceDisplay(run: Run): { label: string; fullPath: string | null } 
   return { label: "Worktree · preparing", fullPath };
 }
 
+const SETTLED_STATUS_SET = new Set(["completed", "failed", "killed", "timed-out"]);
+
 function batchProgressNote(batch: BatchSummary, nodes: readonly RunTreeNode[]): string {
   if (batch.state === "ready") return "Report pending";
   if (batch.state === "delivered") {
     return batch.deliveredAt ? `Reported ${relativeAge(batch.deliveredAt)} ago` : "Reported";
   }
   if (batch.state === "abandoned") return "Abandoned";
-  const settled = nodes.filter(node => !runIsActive(node.run)).length;
+  const settled = batch.members
+    ? batch.members.filter(m => m.control !== "agent" || SETTLED_STATUS_SET.has(m.status)).length
+    : nodes.filter(node => !runIsActive(node.run)).length;
   return `${settled} of ${batch.memberIds.length} settled`;
 }
 
@@ -251,12 +255,14 @@ function PanelItemList({
   items,
   providers,
   catalogLabels,
+  batchesById,
   positions,
   onSelect,
 }: {
   items: readonly PanelTreeItem[];
   providers: ProviderDirectory;
   catalogLabels: CatalogModelLabels;
+  batchesById: ReadonlyMap<string, BatchSummary>;
   positions: ReadonlyMap<string, number>;
   onSelect: (id: string) => void;
 }) {
@@ -269,6 +275,7 @@ function PanelItemList({
             node={item.node}
             providers={providers}
             catalogLabels={catalogLabels}
+            batchesById={batchesById}
             positions={positions}
             onSelect={onSelect}
           />
@@ -292,6 +299,7 @@ function PanelItemList({
                   node={node}
                   providers={providers}
                   catalogLabels={catalogLabels}
+                  batchesById={batchesById}
                   positions={positions}
                   onSelect={onSelect}
                 />
@@ -405,6 +413,7 @@ function SubagentsThreadPanel({ threadId, environment }: ExperimentalThreadTabPr
                     items={activeItems}
                     providers={providers}
                     catalogLabels={catalogLabels}
+                    batchesById={batchesById}
                     positions={positions}
                     onSelect={selectRun}
                   />
@@ -419,6 +428,7 @@ function SubagentsThreadPanel({ threadId, environment }: ExperimentalThreadTabPr
                     items={inactiveItems}
                     providers={providers}
                     catalogLabels={catalogLabels}
+                    batchesById={batchesById}
                     positions={positions}
                     onSelect={selectRun}
                   />
