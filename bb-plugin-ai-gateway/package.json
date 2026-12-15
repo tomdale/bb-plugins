@@ -3,6 +3,16 @@
   "version": "0.1.0",
   "type": "module",
   "description": "Direct Vercel AI Gateway AI service for BB thread titles, commit messages, and voice input.",
+  "keywords": [
+    "bb-plugin",
+    "ai-gateway",
+    "vercel",
+    "ai-services",
+    "voice",
+    "transcription",
+    "titles",
+    "commits"
+  ],
   "engines": {
     "bb": ">=0.44",
     "bbPluginSdk": ">=0.6.5"
@@ -18,8 +28,11 @@
     "host": "./host.ts",
     "skills": []
   },
+  "bbMarketplace": {
+    "category": "agents-and-providers"
+  },
   "dependencies": {
-    "@get-bb/plugin-sdk": "0.6.321",
+    "@get-bb/plugin-sdk": "0.6.324",
     "@radix-ui/react-slot": "^1.5.3",
     "zod": "^4.3.6"
   },
@@ -51,6 +64,7 @@
     "build": "bb plugin build"
   },
   "files": [
+    "PLUGIN_OVERVIEW.md",
     "README.md",
     "app.css",
     "app.tsx",
