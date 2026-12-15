@@ -6,21 +6,33 @@ import {
   gatewayModelIdSchema,
   MAX_HINT_CHARS,
   reasoningEffortSchema,
+  type ModelCatalogItem,
   type ReasoningEffort,
 } from "./contract.js";
+import {
+  DEFAULT_MODEL,
+  DEFAULT_REASONING_EFFORT,
+  DEFAULT_TRANSCRIPTION_MODEL,
+  extractCompatibleCatalog,
+} from "./models.js";
 
-export const DEFAULT_MODEL = "google/gemini-2.5-flash-lite";
-export const DEFAULT_TRANSCRIPTION_MODEL = "openai/gpt-4o-mini-transcribe";
-export const DEFAULT_REASONING_EFFORT: ReasoningEffort = "default";
+export {
+  DEFAULT_MODEL,
+  DEFAULT_REASONING_EFFORT,
+  DEFAULT_TRANSCRIPTION_MODEL,
+} from "./models.js";
+
 export const AI_GATEWAY_CHAT_URL =
   "https://ai-gateway.vercel.sh/v1/chat/completions";
 export const AI_GATEWAY_TRANSCRIPTION_URL =
   "https://ai-gateway.vercel.sh/v4/ai/transcription-model";
+export const AI_GATEWAY_MODELS_URL = "https://ai-gateway.vercel.sh/v1/models";
 
 const MAX_COMPLETION_TOKENS = 512;
 const MAX_ERROR_BODY_BYTES = 8 * 1024;
 const MAX_RESPONSE_BYTES = 256 * 1024;
 const MAX_TRANSCRIPTION_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_MODELS_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_ERROR_MESSAGE_CHARS = 240;
 
 export const MISSING_KEY_MESSAGE =
@@ -139,7 +151,7 @@ async function readBoundedText(
 
 export function extractGatewayError(
   body: string,
-  apiKey: string,
+  apiKey?: string,
 ): string | undefined {
   let payload: unknown;
   try {
@@ -433,6 +445,76 @@ export async function transcribeWithGateway({
   return extractTranscriptionText(payload);
 }
 
+export interface GatewayListModelsOptions {
+  apiKey?: string | null;
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+}
+
+export async function fetchGatewayModelCatalog({
+  apiKey = null,
+  signal,
+  fetchImpl = fetch,
+}: GatewayListModelsOptions = {}): Promise<{
+  text: ModelCatalogItem[];
+  transcription: ModelCatalogItem[];
+}> {
+  const trimmedKey = apiKey?.trim() || null;
+  const headers: Record<string, string> = {};
+  if (trimmedKey !== null) {
+    headers.authorization = `Bearer ${trimmedKey}`;
+  }
+
+  let response: Response;
+  try {
+    response = await fetchImpl(AI_GATEWAY_MODELS_URL, {
+      method: "GET",
+      signal,
+      headers,
+    });
+  } catch (error) {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new Error("Model catalog request was cancelled.");
+    }
+    const detail =
+      error instanceof Error
+        ? sanitizeErrorMessage(error.message, trimmedKey ?? undefined)
+        : "";
+    throw new Error(
+      detail
+        ? `Could not load Vercel AI Gateway models: ${detail}`
+        : "Could not load Vercel AI Gateway models.",
+    );
+  }
+
+  if (!response.ok) {
+    let detail: string | undefined;
+    try {
+      const errorBody = await readBoundedText(response, MAX_ERROR_BODY_BYTES);
+      detail = extractGatewayError(errorBody, trimmedKey ?? undefined);
+    } catch {
+      await response.body?.cancel();
+    }
+    throw new Error(
+      `Could not load Vercel AI Gateway models (${response.status})${detail ? `: ${detail}` : "."}`,
+    );
+  }
+
+  const rawBody = await readBoundedText(response, MAX_MODELS_RESPONSE_BYTES);
+  if (rawBody.length === 0) {
+    throw new Error("Vercel AI Gateway returned an empty model catalog.");
+  }
+  let payload: unknown;
+  try {
+    payload = JSON.parse(rawBody);
+  } catch {
+    throw new Error("Vercel AI Gateway returned malformed model catalog JSON.");
+  }
+  return extractCompatibleCatalog(payload);
+}
+
 export function resolvePiAuthPath(
   env: NodeJS.ProcessEnv = process.env,
   homeDir: string = homedir(),
@@ -487,3 +569,9 @@ export async function resolveHostGatewayKey({
   const envKey = env.AI_GATEWAY_API_KEY?.trim();
   return envKey && envKey.length > 0 ? envKey : null;
 }
+
+export const GATEWAY_DEFAULTS = {
+  model: DEFAULT_MODEL,
+  transcriptionModel: DEFAULT_TRANSCRIPTION_MODEL,
+  reasoningEffort: DEFAULT_REASONING_EFFORT,
+} as const;

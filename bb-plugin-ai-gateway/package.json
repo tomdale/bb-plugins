@@ -14,20 +14,34 @@
       "icon": "AiBrain01"
     },
     "server": "./server.ts",
+    "app": "./app.tsx",
     "host": "./host.ts",
     "skills": []
   },
   "dependencies": {
+    "@get-bb/plugin-sdk": "0.6.321",
+    "@radix-ui/react-slot": "^1.5.3",
     "zod": "^4.3.6"
   },
   "devDependencies": {
-    "@get-bb/plugin-sdk": "0.6.321",
+    "@radix-ui/react-dialog": "^1.3.2",
+    "@radix-ui/react-select": "^2.4.2",
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
     "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
     "better-sqlite3": "^12.11.1",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
     "cron-parser": "^5.10.1",
     "hono": "^4.13.10",
+    "jsdom": "^29.1.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "sonner": "^2.0.8",
+    "tailwind-merge": "^3.7.3",
     "typescript": "^5.7.0",
     "vitest": "^4.1.11"
   },
@@ -38,9 +52,16 @@
   },
   "files": [
     "README.md",
+    "app.css",
+    "app.tsx",
+    "components",
+    "components.json",
     "contract.ts",
     "gateway.ts",
+    "hooks",
     "host.ts",
+    "lib",
+    "models.ts",
     "server.ts",
     "tsconfig.json",
     "dist"

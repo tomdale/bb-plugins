@@ -170,4 +170,58 @@ describe("host entry", () => {
       await harness.experimental_dispose();
     }
   });
+
+  it("lists compatible models via the host key", async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "bb-ai-gateway-host-"));
+    process.env.PI_CODING_AGENT_DIR = tempDir;
+    process.env.AI_GATEWAY_API_KEY = "vck_host_catalog_key";
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          data: [
+            {
+              id: "google/gemini-2.5-flash-lite",
+              name: "Gemini 2.5 Flash Lite",
+              owned_by: "google",
+              type: "language",
+            },
+            {
+              id: "openai/gpt-4o-mini-transcribe",
+              name: "GPT-4o mini Transcribe",
+              owned_by: "openai",
+              type: "transcription",
+            },
+          ],
+        }),
+        { status: 200 },
+      ),
+    );
+
+    const harness = experimental_createHostEntryHarness(hostEntry);
+    try {
+      const result = await harness.experimental_call("listModels", {
+        timeoutMs: 5_000,
+      });
+      expect(result).toEqual({
+        ok: true,
+        text: [
+          {
+            id: "google/gemini-2.5-flash-lite",
+            name: "Gemini 2.5 Flash Lite",
+            owner: "google",
+          },
+        ],
+        transcription: [
+          {
+            id: "openai/gpt-4o-mini-transcribe",
+            name: "GPT-4o mini Transcribe",
+            owner: "openai",
+          },
+        ],
+      });
+    } finally {
+      await harness.experimental_dispose();
+    }
+  });
 });

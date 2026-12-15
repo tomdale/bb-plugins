@@ -2,17 +2,24 @@ import { describe, expect, it, vi } from "vitest";
 import { gatewayModelIdSchema } from "./contract.js";
 import {
   AI_GATEWAY_CHAT_URL,
+  AI_GATEWAY_MODELS_URL,
   AI_GATEWAY_TRANSCRIPTION_URL,
   completeWithGateway,
   extractCompletionText,
   extractGatewayError,
   extractTranscriptionText,
+  fetchGatewayModelCatalog,
   normalizeAudioMediaType,
   resolveHostGatewayKey,
   resolvePiAuthPath,
   sanitizeErrorMessage,
   transcribeWithGateway,
 } from "./gateway.js";
+import {
+  extractCompatibleCatalog,
+  filterModelsByQuery,
+  sanitizeStoredModelConfig,
+} from "./models.js";
 
 describe("gatewayModelIdSchema", () => {
   it("accepts provider/model IDs and trims whitespace", () => {
@@ -388,5 +395,137 @@ describe("transcribeWithGateway", () => {
     ).rejects.toThrow(
       "Vercel AI Gateway transcription failed (403): Rejected [redacted]",
     );
+  });
+});
+
+describe("extractCompatibleCatalog and fetchGatewayModelCatalog", () => {
+  it("filters language and HTTP-compatible transcription models and excludes batch/streaming-only entries", () => {
+    const catalog = extractCompatibleCatalog({
+      data: [
+        {
+          id: "google/gemini-2.5-flash-lite",
+          name: "Gemini 2.5 Flash Lite",
+          owned_by: "google",
+          type: "language",
+          modalities: { input: ["text"], output: ["text"] },
+        },
+        {
+          id: "google/gemini-2.5-flash-lite-batch",
+          name: "Gemini 2.5 Flash Lite Batch",
+          owned_by: "google",
+          type: "language",
+        },
+        {
+          id: "google/gemini-2.5-flash-image",
+          name: "Gemini Image",
+          owned_by: "google",
+          type: "language",
+          modalities: { input: ["text"], output: ["image"] },
+        },
+        {
+          id: "openai/gpt-4o-mini-transcribe",
+          name: "GPT-4o mini Transcribe",
+          owned_by: "openai",
+          type: "transcription",
+        },
+        {
+          id: "openai/gpt-transcribe",
+          name: "GPT Transcribe",
+          owned_by: "openai",
+          type: "transcription",
+          tags: ["websocket-transcription"],
+        },
+        {
+          id: "openai/gpt-live-transcribe",
+          name: "GPT Live Transcribe",
+          owned_by: "openai",
+          type: "transcription",
+          tags: ["websocket-transcription"],
+        },
+        {
+          id: "elevenlabs/scribe-v2-realtime",
+          name: "Scribe v2 Realtime",
+          owned_by: "elevenlabs",
+          type: "transcription",
+          tags: ["websocket-transcription"],
+        },
+        {
+          id: "openai/tts-1",
+          name: "TTS 1",
+          owned_by: "openai",
+          type: "speech",
+        },
+      ],
+    });
+
+    expect(catalog.text.map((m) => m.id)).toEqual([
+      "google/gemini-2.5-flash-lite",
+    ]);
+    expect(catalog.transcription.map((m) => m.id)).toEqual([
+      "openai/gpt-transcribe",
+      "openai/gpt-4o-mini-transcribe",
+    ]);
+  });
+
+  it("matches multi-word queries across name, id, and owner", () => {
+    const models = [
+      {
+        id: "google/gemini-2.5-flash-lite",
+        name: "Gemini 2.5 Flash Lite",
+        owner: "google",
+      },
+      {
+        id: "anthropic/claude-haiku-4.5",
+        name: "Claude Haiku 4.5",
+        owner: "anthropic",
+      },
+    ];
+    expect(filterModelsByQuery(models, "gemini lite").map((m) => m.id)).toEqual(
+      ["google/gemini-2.5-flash-lite"],
+    );
+    expect(filterModelsByQuery(models, "anthropic 4.5").map((m) => m.id)).toEqual(
+      ["anthropic/claude-haiku-4.5"],
+    );
+  });
+
+  it("sanitizes stored model config field by field", () => {
+    expect(
+      sanitizeStoredModelConfig({
+        textModel: "anthropic/claude-haiku-4.5",
+        transcriptionModel: 42,
+        reasoningEffort: "low",
+      }),
+    ).toEqual({
+      textModel: "anthropic/claude-haiku-4.5",
+      transcriptionModel: "openai/gpt-4o-mini-transcribe",
+      reasoningEffort: "low",
+    });
+  });
+
+  it("sends bearer auth when an API key is provided to fetchGatewayModelCatalog", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          data: [
+            {
+              id: "openai/gpt-4.1-nano",
+              name: "GPT-4.1 nano",
+              owned_by: "openai",
+              type: "language",
+            },
+          ],
+        }),
+        { status: 200 },
+      ),
+    );
+    const catalog = await fetchGatewayModelCatalog({
+      apiKey: "vck_catalog_key",
+      fetchImpl: fetchMock,
+    });
+    expect(catalog.text).toHaveLength(1);
+    expect(fetchMock.mock.calls[0]![0]).toBe(AI_GATEWAY_MODELS_URL);
+    expect(fetchMock.mock.calls[0]![1]?.headers).toEqual({
+      authorization: "Bearer vck_catalog_key",
+    });
   });
 });

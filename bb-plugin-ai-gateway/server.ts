@@ -1,29 +1,30 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
-  gatewayModelIdSchema,
   hostContract,
   MAX_AUDIO_BYTES,
   MAX_HINT_CHARS,
-  reasoningEffortSchema,
-  reasoningEffortValues,
-  type ReasoningEffort,
+  rpcContract,
+  type ModelCatalogItem,
+  type ModelConfig,
 } from "./contract.js";
 import {
   completeWithGateway,
-  DEFAULT_MODEL,
-  DEFAULT_REASONING_EFFORT,
-  DEFAULT_TRANSCRIPTION_MODEL,
+  fetchGatewayModelCatalog,
   normalizeAudioMediaType,
   sanitizeErrorMessage,
   transcribeWithGateway,
 } from "./gateway.js";
+import { sanitizeStoredModelConfig } from "./models.js";
 
 const SERVICE_ID = "ai-gateway";
 const SERVICE_DISPLAY_NAME = "Vercel AI Gateway";
+const CONFIG_KV_KEY = "config";
 const HOST_COMPLETE_TIMEOUT_MS = 8_000;
 const HOST_TRANSCRIBE_TIMEOUT_MS = 65_000;
+const HOST_MODELS_TIMEOUT_MS = 10_000;
 const HOST_RPC_GRACE_MS = 2_000;
 const HOST_STATUS_TIMEOUT_MS = 5_000;
+const CATALOG_CACHE_TTL_MS = 5 * 60 * 1000;
 
 const NO_PRIMARY_HOST_MESSAGE =
   "Add an API key in AI Gateway plugin settings or connect a primary machine with Pi AI Gateway credentials.";
@@ -42,14 +43,16 @@ function environmentKeyResolver(
   };
 }
 
-function parseReasoningEffort(value: unknown): ReasoningEffort {
-  const parsed = reasoningEffortSchema.safeParse(value);
-  return parsed.success ? parsed.data : DEFAULT_REASONING_EFFORT;
+interface CachedCatalog {
+  fetchedAt: number;
+  text: ModelCatalogItem[];
+  transcription: ModelCatalogItem[];
 }
 
 export default async function plugin(bb: BbPluginApi) {
   const resolveEnvironmentKey = environmentKeyResolver(bb);
   const host = bb.hosts.experimental_client({ contract: hostContract });
+  let cachedCatalog: CachedCatalog | null = null;
 
   const settings = bb.settings.define({
     apiKey: {
@@ -59,37 +62,16 @@ export default async function plugin(bb: BbPluginApi) {
         "Optional server-side Vercel AI Gateway key. Leave blank to use Pi's vercel-ai-gateway key or AI_GATEWAY_API_KEY on the primary machine.",
       secret: true,
     },
-    model: {
-      type: "string",
-      label: "Model",
-      description:
-        "Vercel AI Gateway model ID for thread titles and commit messages (for example google/gemini-2.5-flash-lite or openai/gpt-4.1-nano).",
-      default: DEFAULT_MODEL,
-      experimental_schema: gatewayModelIdSchema,
-    },
-    transcriptionModel: {
-      type: "string",
-      label: "Transcription model",
-      description:
-        "Vercel AI Gateway transcription model ID for voice input (for example openai/gpt-4o-mini-transcribe or openai/gpt-4o-transcribe).",
-      default: DEFAULT_TRANSCRIPTION_MODEL,
-      experimental_schema: gatewayModelIdSchema,
-    },
-    reasoningEffort: {
-      type: "select",
-      label: "Reasoning effort",
-      description:
-        "Optional reasoning_effort passed to AI Gateway for text tasks. Provider default omits the field.",
-      options: [...reasoningEffortValues],
-      experimental_optionLabels: {
-        default: "Provider default",
-        none: "None",
-        minimal: "Minimal",
-        low: "Low",
-      },
-      default: DEFAULT_REASONING_EFFORT,
-    },
   });
+
+  settings.onChange(() => {
+    cachedCatalog = null;
+  });
+
+  async function readConfig(): Promise<ModelConfig> {
+    const stored = await bb.storage.kv.get<unknown>(CONFIG_KV_KEY);
+    return sanitizeStoredModelConfig(stored);
+  }
 
   async function resolveServerApiKey(
     configuredKey: string | undefined,
@@ -110,26 +92,101 @@ export default async function plugin(bb: BbPluginApi) {
     return config.primaryHostId;
   }
 
+  async function loadCatalog(
+    refresh: boolean,
+    signal?: AbortSignal,
+  ): Promise<CachedCatalog> {
+    const now = Date.now();
+    if (
+      !refresh &&
+      cachedCatalog !== null &&
+      now - cachedCatalog.fetchedAt <= CATALOG_CACHE_TTL_MS
+    ) {
+      return cachedCatalog;
+    }
+
+    const { apiKey } = await settings.get();
+    const serverKey = await resolveServerApiKey(apiKey);
+    if (serverKey !== null) {
+      const catalog = await fetchGatewayModelCatalog({
+        apiKey: serverKey,
+        signal,
+      });
+      cachedCatalog = { fetchedAt: Date.now(), ...catalog };
+      return cachedCatalog;
+    }
+
+    const hostId = await primaryHostId();
+    if (hostId !== null) {
+      const result = await host.call(
+        "listModels",
+        { timeoutMs: HOST_MODELS_TIMEOUT_MS },
+        {
+          hostId,
+          signal,
+          timeoutMs: HOST_MODELS_TIMEOUT_MS + HOST_RPC_GRACE_MS,
+        },
+      );
+      if (!result.ok) {
+        throw new Error(
+          sanitizeErrorMessage(result.message) ||
+            "Could not load Vercel AI Gateway models.",
+        );
+      }
+      cachedCatalog = {
+        fetchedAt: Date.now(),
+        text: result.text,
+        transcription: result.transcription,
+      };
+      return cachedCatalog;
+    }
+
+    const catalog = await fetchGatewayModelCatalog({ signal });
+    cachedCatalog = { fetchedAt: Date.now(), ...catalog };
+    return cachedCatalog;
+  }
+
+  bb.rpc.register(rpcContract, {
+    getConfig: async () => readConfig(),
+    setConfig: async (patch) => {
+      const current = await readConfig();
+      const next: ModelConfig = {
+        textModel: patch.textModel ?? current.textModel,
+        transcriptionModel:
+          patch.transcriptionModel ?? current.transcriptionModel,
+        reasoningEffort: patch.reasoningEffort ?? current.reasoningEffort,
+      };
+      await bb.storage.kv.set(CONFIG_KV_KEY, next);
+      bb.rpc.experimental_invalidate(["config"]);
+      return next;
+    },
+    listModels: async ({ task, refresh }, context) => {
+      const catalog = await loadCatalog(
+        refresh === true,
+        context.experimental_signal,
+      );
+      return {
+        models: task === "text" ? catalog.text : catalog.transcription,
+      };
+    },
+  });
+
   bb.experimental_aiServices.register({
     id: SERVICE_ID,
     displayName: SERVICE_DISPLAY_NAME,
     async complete(prompt, { signal }) {
-      const configured = await settings.get();
-      const parsedModel = gatewayModelIdSchema.safeParse(configured.model);
-      if (!parsedModel.success) {
-        throw new Error(
-          parsedModel.error.issues[0]?.message ?? "Invalid AI Gateway model ID.",
-        );
-      }
+      const [config, { apiKey }] = await Promise.all([
+        readConfig(),
+        settings.get(),
+      ]);
 
-      const reasoningEffort = parseReasoningEffort(configured.reasoningEffort);
-      const serverKey = await resolveServerApiKey(configured.apiKey);
+      const serverKey = await resolveServerApiKey(apiKey);
       if (serverKey !== null) {
         return completeWithGateway({
           apiKey: serverKey,
-          model: parsedModel.data,
+          model: config.textModel,
           prompt,
-          reasoningEffort,
+          reasoningEffort: config.reasoningEffort,
           signal,
         });
       }
@@ -142,9 +199,9 @@ export default async function plugin(bb: BbPluginApi) {
       const result = await host.call(
         "complete",
         {
-          model: parsedModel.data,
+          model: config.textModel,
           prompt,
-          reasoningEffort,
+          reasoningEffort: config.reasoningEffort,
           timeoutMs: HOST_COMPLETE_TIMEOUT_MS,
         },
         {
@@ -171,28 +228,21 @@ export default async function plugin(bb: BbPluginApi) {
         );
       }
 
-      const configured = await settings.get();
-      const parsedModel = gatewayModelIdSchema.safeParse(
-        configured.transcriptionModel,
-      );
-      if (!parsedModel.success) {
-        throw new Error(
-          parsedModel.error.issues[0]?.message ??
-            "Invalid AI Gateway transcription model ID.",
-        );
-      }
-
+      const [config, { apiKey }] = await Promise.all([
+        readConfig(),
+        settings.get(),
+      ]);
       const audioBase64 = Buffer.from(await audio.arrayBuffer()).toString(
         "base64",
       );
       const mediaType = normalizeAudioMediaType(audio.type, audio.name);
       const boundedHint = hint?.trim().slice(0, MAX_HINT_CHARS) || null;
 
-      const serverKey = await resolveServerApiKey(configured.apiKey);
+      const serverKey = await resolveServerApiKey(apiKey);
       if (serverKey !== null) {
         return transcribeWithGateway({
           apiKey: serverKey,
-          model: parsedModel.data,
+          model: config.transcriptionModel,
           audioBase64,
           mediaType,
           hint: boundedHint,
@@ -208,7 +258,7 @@ export default async function plugin(bb: BbPluginApi) {
       const result = await host.call(
         "transcribe",
         {
-          model: parsedModel.data,
+          model: config.transcriptionModel,
           audioBase64,
           mediaType,
           hint: boundedHint,
@@ -229,29 +279,8 @@ export default async function plugin(bb: BbPluginApi) {
       return result.text;
     },
     async status() {
-      const configured = await settings.get();
-      const parsedModel = gatewayModelIdSchema.safeParse(configured.model);
-      if (!parsedModel.success) {
-        return {
-          ready: false,
-          message:
-            parsedModel.error.issues[0]?.message ??
-            "Invalid AI Gateway model ID.",
-        };
-      }
-      const parsedTranscriptionModel = gatewayModelIdSchema.safeParse(
-        configured.transcriptionModel,
-      );
-      if (!parsedTranscriptionModel.success) {
-        return {
-          ready: false,
-          message:
-            parsedTranscriptionModel.error.issues[0]?.message ??
-            "Invalid AI Gateway transcription model ID.",
-        };
-      }
-
-      const serverKey = await resolveServerApiKey(configured.apiKey);
+      const { apiKey } = await settings.get();
+      const serverKey = await resolveServerApiKey(apiKey);
       if (serverKey !== null) {
         return { ready: true };
       }

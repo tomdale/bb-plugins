@@ -32,26 +32,29 @@ The plugin checks credential sources in order:
    `~/.pi/agent/auth.json`), then `AI_GATEWAY_API_KEY` in the host environment.
 
 For host credentials, `host.ts` calls Vercel AI Gateway directly from the
-primary machine (`https://ai-gateway.vercel.sh/v1/chat/completions` for text and
-`https://ai-gateway.vercel.sh/v4/ai/transcription-model` for voice) and returns
-the text result to `server.ts`.
+primary machine (`https://ai-gateway.vercel.sh/v1/chat/completions` for text,
+`https://ai-gateway.vercel.sh/v4/ai/transcription-model` for voice, and
+`https://ai-gateway.vercel.sh/v1/models` for the model picker) and returns the
+results to `server.ts`.
 
 ## Settings
 
-Configure settings in **Settings → Installed plugins → AI Gateway** or with
-`bb plugin config ai-gateway`:
+Configure the plugin in **Settings → Installed plugins → AI Gateway**:
 
-| Setting              | Default                          | Description                                                                   |
-| -------------------- | -------------------------------- | ----------------------------------------------------------------------------- |
-| `apiKey`             | unset                            | Optional server-side Vercel AI Gateway API key override                       |
-| `model`              | `google/gemini-2.5-flash-lite`   | Gateway model ID (`provider/model`) for thread titles and commit messages     |
-| `transcriptionModel` | `openai/gpt-4o-mini-transcribe`  | Gateway transcription model ID (`provider/model`) for voice input             |
-| `reasoningEffort`    | `default`                        | Optional `reasoning_effort` for text tasks (`default`, `none`, `minimal`, `low`) |
+- **API key override**: optional server-side Vercel AI Gateway API key.
+- **Text completions**: curated picker for thread titles and commit messages
+  (default `google/gemini-2.5-flash-lite`), plus **Other…** to search and choose
+  any compatible Vercel AI Gateway language model.
+- **Reasoning effort**: optional `reasoning_effort` for text completions
+  (`Provider default`, `None`, `Minimal`, or `Low`); `Provider default` omits
+  `reasoning_effort` from the request body.
+- **Voice input**: curated picker for audio transcription (default
+  `openai/gpt-4o-mini-transcribe`), plus **Other…** to search and choose any
+  compatible Vercel AI Gateway transcription model.
 
-Choosing `default` for `reasoningEffort` omits `reasoning_effort` from the
-request body so each model uses its provider default. Voice transcription
-accepts recordings up to 20 MiB and passes BB's vocabulary hint as
-`providerOptions.openai.prompt` when `transcriptionModel` starts with `openai/`.
+Voice transcription accepts recordings up to 20 MiB and passes BB's vocabulary
+hint as `providerOptions.openai.prompt` when the transcription model starts with
+`openai/`.
 
 ## Verification
 

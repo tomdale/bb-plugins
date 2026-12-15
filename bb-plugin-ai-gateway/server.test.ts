@@ -20,7 +20,17 @@ describe("ai-gateway plugin server", () => {
 
   it("uses only public SDK imports and dependencies", async () => {
     const scan = await experimental_scanPublicSdkOnly(packageRoot, {
-      allow: [/^vitest(?:\/config)?$/],
+      allow: [
+        /^vitest(?:\/config)?$/,
+        /^@testing-library\//,
+        /^react(?:-dom)?$/,
+        /^@radix-ui\/react-/,
+        /^class-variance-authority$/,
+        /^clsx$/,
+        /^tailwind-merge$/,
+        /^sonner$/,
+        /^@\//,
+      ],
     });
     expect(scan.violations).toEqual([]);
     expect(scan.privateDependencies).toEqual([]);
@@ -48,7 +58,32 @@ describe("ai-gateway plugin server", () => {
     }
   });
 
-  it("calls AI Gateway directly on the server when apiKey setting is set and applies live setting updates", async () => {
+  it("sanitizes corrupted stored config fields individually without discarding valid fields", async () => {
+    delete process.env.AI_GATEWAY_API_KEY;
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "ai-gateway",
+      settings: { apiKey: "vck_setting_key" },
+    });
+    try {
+      await bb.storage.kv.set("config", {
+        textModel: "openai/gpt-4.1-mini",
+        transcriptionModel: "bad-model-without-slash",
+        reasoningEffort: "invalid",
+      });
+      await plugin(bb);
+
+      const config = await harness.behavior.callRpc("getConfig", {});
+      expect(config).toEqual({
+        textModel: "openai/gpt-4.1-mini",
+        transcriptionModel: DEFAULT_TRANSCRIPTION_MODEL,
+        reasoningEffort: "default",
+      });
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("calls AI Gateway directly on the server when apiKey setting is set and applies RPC config updates", async () => {
     delete process.env.AI_GATEWAY_API_KEY;
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(
@@ -67,7 +102,8 @@ describe("ai-gateway plugin server", () => {
     });
     try {
       await plugin(bb);
-      const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
+      const service =
+        harness.inspection.registrations.aiServiceRegistrations[0]!;
       const controller = new AbortController();
 
       const first = await service.complete!("Summarize prompt", {
@@ -82,10 +118,16 @@ describe("ai-gateway plugin server", () => {
       expect(firstBody.model).toBe(DEFAULT_MODEL);
       expect("reasoning_effort" in firstBody).toBe(false);
 
-      await harness.behavior.setSettings({
-        model: "openai/gpt-4.1-nano",
+      const updated = await harness.behavior.callRpc("setConfig", {
+        textModel: "openai/gpt-4.1-nano",
         reasoningEffort: "none",
       });
+      expect(updated).toEqual({
+        textModel: "openai/gpt-4.1-nano",
+        transcriptionModel: DEFAULT_TRANSCRIPTION_MODEL,
+        reasoningEffort: "none",
+      });
+
       fetchSpy.mockResolvedValueOnce(
         new Response(
           JSON.stringify({
@@ -136,7 +178,8 @@ describe("ai-gateway plugin server", () => {
     });
     try {
       await plugin(bb);
-      const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
+      const service =
+        harness.inspection.registrations.aiServiceRegistrations[0]!;
       expect(await service.status?.()).toEqual({ ready: true });
 
       const text = await service.complete!("Name this thread", {
@@ -161,7 +204,8 @@ describe("ai-gateway plugin server", () => {
     });
     try {
       await plugin(bb);
-      const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
+      const service =
+        harness.inspection.registrations.aiServiceRegistrations[0]!;
       const status = await service.status?.();
       expect(status?.ready).toBe(false);
       await expect(
@@ -190,7 +234,8 @@ describe("ai-gateway plugin server", () => {
     });
     try {
       await plugin(bb);
-      const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
+      const service =
+        harness.inspection.registrations.aiServiceRegistrations[0]!;
       await expect(
         service.complete!("Name this thread", {
           signal: new AbortController().signal,
@@ -201,7 +246,7 @@ describe("ai-gateway plugin server", () => {
     }
   });
 
-  it("rejects invalid model settings via schema validation", async () => {
+  it("rejects invalid model IDs in setConfig RPC", async () => {
     delete process.env.AI_GATEWAY_API_KEY;
     const { bb, harness } = createFakePluginHost({
       pluginId: "ai-gateway",
@@ -210,10 +255,14 @@ describe("ai-gateway plugin server", () => {
     try {
       await plugin(bb);
       await expect(
-        harness.behavior.setSettings({ model: "not-a-gateway-id" }),
+        harness.behavior.callRpc("setConfig", {
+          textModel: "not-a-gateway-id",
+        }),
       ).rejects.toThrow();
       await expect(
-        harness.behavior.setSettings({ transcriptionModel: "whisper-1" }),
+        harness.behavior.callRpc("setConfig", {
+          transcriptionModel: "whisper-1",
+        }),
       ).rejects.toThrow();
     } finally {
       await harness.lifecycle.dispose();
@@ -222,9 +271,11 @@ describe("ai-gateway plugin server", () => {
 
   it("transcribes directly on the server when apiKey setting is set and applies live transcriptionModel updates", async () => {
     delete process.env.AI_GATEWAY_API_KEY;
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      new Response(JSON.stringify({ text: "Hello voice" }), { status: 200 }),
-    );
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(
+        new Response(JSON.stringify({ text: "Hello voice" }), { status: 200 }),
+      );
     const hostRpcSpy = vi.fn();
     const { bb, harness } = createFakePluginHost({
       pluginId: "ai-gateway",
@@ -233,7 +284,8 @@ describe("ai-gateway plugin server", () => {
     });
     try {
       await plugin(bb);
-      const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
+      const service =
+        harness.inspection.registrations.aiServiceRegistrations[0]!;
       const file = new File([new Uint8Array([1, 2, 3, 4])], "clip.webm", {
         type: "audio/webm;codecs=opus",
       });
@@ -248,7 +300,7 @@ describe("ai-gateway plugin server", () => {
         "ai-model-id": DEFAULT_TRANSCRIPTION_MODEL,
       });
 
-      await harness.behavior.setSettings({
+      await harness.behavior.callRpc("setConfig", {
         transcriptionModel: "openai/gpt-4o-transcribe",
       });
       fetchSpy.mockResolvedValueOnce(
@@ -293,7 +345,8 @@ describe("ai-gateway plugin server", () => {
     });
     try {
       await plugin(bb);
-      const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
+      const service =
+        harness.inspection.registrations.aiServiceRegistrations[0]!;
       const file = new File([new Uint8Array([9, 8, 7])], "memo.m4a", {
         type: "",
       });
@@ -308,6 +361,76 @@ describe("ai-gateway plugin server", () => {
     }
   });
 
+  it("loads and caches compatible models via host RPC when no server key is set", async () => {
+    delete process.env.AI_GATEWAY_API_KEY;
+    let hostCalls = 0;
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "ai-gateway",
+      sdk: {
+        system: {
+          config: async () => ({ primaryHostId: "host_primary" }),
+        },
+      },
+      experimental_callHostRpc: async ({ method }) => {
+        expect(method).toBe("listModels");
+        hostCalls += 1;
+        return {
+          ok: true,
+          text: [
+            {
+              id: "anthropic/claude-haiku-4.5",
+              name: "Claude Haiku 4.5",
+              owner: "anthropic",
+            },
+          ],
+          transcription: [
+            {
+              id: "openai/gpt-4o-mini-transcribe",
+              name: "GPT-4o mini Transcribe",
+              owner: "openai",
+            },
+          ],
+        };
+      },
+    });
+    try {
+      await plugin(bb);
+      const textModels = await harness.behavior.callRpc("listModels", {
+        task: "text",
+      });
+      expect(textModels).toEqual({
+        models: [
+          {
+            id: "anthropic/claude-haiku-4.5",
+            name: "Claude Haiku 4.5",
+            owner: "anthropic",
+          },
+        ],
+      });
+      const transcriptionModels = await harness.behavior.callRpc("listModels", {
+        task: "transcription",
+      });
+      expect(transcriptionModels).toEqual({
+        models: [
+          {
+            id: "openai/gpt-4o-mini-transcribe",
+            name: "GPT-4o mini Transcribe",
+            owner: "openai",
+          },
+        ],
+      });
+      expect(hostCalls).toBe(1);
+
+      await harness.behavior.callRpc("listModels", {
+        task: "text",
+        refresh: true,
+      });
+      expect(hostCalls).toBe(2);
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
   it("rejects empty audio files before calling the gateway", async () => {
     delete process.env.AI_GATEWAY_API_KEY;
     const { bb, harness } = createFakePluginHost({
@@ -316,7 +439,8 @@ describe("ai-gateway plugin server", () => {
     });
     try {
       await plugin(bb);
-      const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
+      const service =
+        harness.inspection.registrations.aiServiceRegistrations[0]!;
       const emptyFile = new File([], "empty.wav", { type: "audio/wav" });
       await expect(
         service.transcribe!(emptyFile, {

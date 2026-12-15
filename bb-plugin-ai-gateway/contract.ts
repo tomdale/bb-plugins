@@ -1,29 +1,27 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import {
+  gatewayModelIdSchema,
+  modelCatalogItemSchema,
+  modelConfigSchema,
+  modelTaskSchema,
+  reasoningEffortSchema,
+} from "./models.js";
 
-export const reasoningEffortValues = [
-  "default",
-  "none",
-  "minimal",
-  "low",
-] as const;
-
-export type ReasoningEffort = (typeof reasoningEffortValues)[number];
-
-export const reasoningEffortSchema = z.enum(reasoningEffortValues);
-
-export const GATEWAY_MODEL_ID_PATTERN =
-  /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._:-]*$/i;
-
-export const gatewayModelIdSchema = z
-  .string()
-  .trim()
-  .min(1, "Model ID is required")
-  .max(200, "Model ID must be at most 200 characters")
-  .refine(
-    (value) => GATEWAY_MODEL_ID_PATTERN.test(value),
-    "Use a Gateway model ID like provider/model",
-  );
+export {
+  GATEWAY_MODEL_ID_PATTERN,
+  gatewayModelIdSchema,
+  modelCatalogItemSchema,
+  modelConfigSchema,
+  modelTaskSchema,
+  modelTaskValues,
+  reasoningEffortSchema,
+  reasoningEffortValues,
+  type ModelCatalogItem,
+  type ModelConfig,
+  type ModelTask,
+  type ReasoningEffort,
+} from "./models.js";
 
 export const MAX_PROMPT_CHARS = 256 * 1024;
 export const MAX_HOST_TIMEOUT_MS = 30_000;
@@ -39,6 +37,17 @@ export const hostStatusOutputSchema = z.discriminatedUnion("ready", [
 
 export const hostTextOutputSchema = z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(true), text: z.string() }).strict(),
+  z.object({ ok: z.literal(false), message: z.string().min(1) }).strict(),
+]);
+
+export const hostModelsOutputSchema = z.discriminatedUnion("ok", [
+  z
+    .object({
+      ok: z.literal(true),
+      text: z.array(modelCatalogItemSchema),
+      transcription: z.array(modelCatalogItemSchema),
+    })
+    .strict(),
   z.object({ ok: z.literal(false), message: z.string().min(1) }).strict(),
 ]);
 
@@ -66,9 +75,49 @@ export const hostContract = defineRpcContract({
       .strict(),
     output: hostTextOutputSchema,
   },
+  listModels: {
+    experimental_retryable: true,
+    input: z
+      .object({
+        timeoutMs: z.number().int().positive().max(MAX_HOST_TIMEOUT_MS),
+      })
+      .strict(),
+    output: hostModelsOutputSchema,
+  },
   status: {
     experimental_retryable: true,
     input: z.object({}).strict(),
     output: hostStatusOutputSchema,
+  },
+});
+
+export const rpcContract = defineRpcContract({
+  getConfig: {
+    input: z.object({}).strict(),
+    output: modelConfigSchema,
+    tags: () => ["config"],
+  },
+  setConfig: {
+    input: z
+      .object({
+        textModel: gatewayModelIdSchema.optional(),
+        transcriptionModel: gatewayModelIdSchema.optional(),
+        reasoningEffort: reasoningEffortSchema.optional(),
+      })
+      .strict(),
+    output: modelConfigSchema,
+  },
+  listModels: {
+    input: z
+      .object({
+        task: modelTaskSchema,
+        refresh: z.boolean().optional(),
+      })
+      .strict(),
+    output: z
+      .object({
+        models: z.array(modelCatalogItemSchema),
+      })
+      .strict(),
   },
 });
