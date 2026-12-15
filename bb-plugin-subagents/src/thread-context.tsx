@@ -154,7 +154,7 @@ function RunRow({
         )}
         side={tooltipSide}
         align={tooltipSide === "left" ? "start" : "center"}
-        sideOffset={tooltipSide === "left" ? 8 : 6}
+        sideOffset={tooltipSide === "left" ? 14 : 6}
         className="px-2.5 py-2"
       >
         <button
