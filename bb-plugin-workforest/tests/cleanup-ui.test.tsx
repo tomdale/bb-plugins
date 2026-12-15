@@ -329,7 +329,8 @@ describe("CleanupSection UI", () => {
       },
     );
 
-    const toggle = await slot.findByRole("button", { name: /Cleanup/ });
+    await slot.findByText("3 orphans");
+    const toggle = slot.getByRole("button", { name: /Cleanup/ });
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     expect(toggle.textContent).toContain("3 orphans");
 
@@ -467,7 +468,8 @@ describe("CleanupSection UI", () => {
       },
     );
 
-    const toggle = await slot.findByRole("button", { name: /Cleanup/ });
+    await slot.findByText("12 orphans");
+    const toggle = slot.getByRole("button", { name: /Cleanup/ });
     fireEvent.click(toggle);
     await slot.findByRole("button", { name: "repo/orphan-00" });
     expect(slot.queryByRole("button", { name: "repo/orphan-11" })).toBeNull();
@@ -498,7 +500,8 @@ describe("CleanupSection UI", () => {
     );
 
     await slot.findByRole("button", { name: /fix-auth/ });
-    const toggle = await slot.findByRole("button", { name: /Cleanup/ });
+    await slot.findByText("Status unavailable");
+    const toggle = slot.getByRole("button", { name: /Cleanup/ });
     expect(toggle.textContent).toContain("Status unavailable");
     fireEvent.click(toggle);
     await slot.findByText("Host unavailable for cleanup");
