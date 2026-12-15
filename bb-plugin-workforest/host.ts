@@ -9,6 +9,7 @@ import {
   buildOperation,
   createWorkforest,
   extractJsonEnvelope,
+  extractWfErrorMessage,
   isProtectedChangeName,
   isWithin,
   parseEnvelope,
@@ -54,25 +55,42 @@ async function resolvedDirectories(signal: AbortSignal) {
 async function canonicalPath(path: string): Promise<string> {
   try {
     return await realpath(path);
-  } catch {
-    return resolve(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return resolve(path);
+    throw error;
   }
 }
 
-function extractWfErrorMessage(error: unknown): string {
-  const raw = error instanceof Error ? error.message : String(error);
-  try {
-    const parsed = JSON.parse(extractJsonEnvelope(raw)) as {
-      ok?: boolean;
-      error?: { message?: unknown };
-    };
-    if (parsed?.ok === false && typeof parsed.error?.message === "string") {
-      return parsed.error.message;
-    }
-  } catch {
-    // Plain text error output.
+const GIT_CLEANLINESS_BUDGET_MS = 60_000;
+
+async function checkWorkingTreeClean(
+  label: string,
+  targetPath: string,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<string | null> {
+  if (timeoutMs <= 0) {
+    return `${label}: cleanliness check budget exceeded at ${targetPath}.`;
   }
-  return raw;
+  try {
+    const output = await runCommand(
+      ["status", "--porcelain", "--untracked-files=all"],
+      {
+        executable: "git",
+        cwd: targetPath,
+        signal,
+        timeoutMs: Math.min(30_000, timeoutMs),
+      },
+    );
+    if (output.trim().length > 0) {
+      return `${label}: checkout has uncommitted or untracked changes at ${targetPath}.`;
+    }
+    return null;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return `${label}: cleanliness check failed at ${targetPath}: ${message}`;
+  }
 }
 
 async function sources(signal: AbortSignal): Promise<WorkforestSource[]> {
@@ -130,6 +148,13 @@ export default experimental_defineHostEntry({
       const dirs = await resolvedDirectories(context.signal);
       if (!dirs.reviews) return [];
       return discoverReviewWorktrees(dirs.reviews);
+    },
+    canonicalizePaths: async ({ paths }) => {
+      const resolved: Record<string, string> = {};
+      for (const path of new Set(paths)) {
+        resolved[path] = await canonicalPath(path);
+      }
+      return resolved;
     },
     deleteReview: async ({ path, dryRun }, context) => {
       if (running || taskRunning || cleanupRunning)
@@ -248,9 +273,22 @@ export default experimental_defineHostEntry({
           );
         }
 
+        if (matched.state !== "ready") {
+          return {
+            status: "protected" as const,
+            protectedReason: "stale" as const,
+            selector: matched.selector,
+            path: matched.path,
+            blockers: [
+              "Refusing to delete stale Workforest entry without --force.",
+            ],
+          };
+        }
+
         if (isProtectedChangeName(matched.changeName)) {
           return {
             status: "protected" as const,
+            protectedReason: "default-branch" as const,
             selector: matched.selector,
             path: matched.path,
             blockers: ["Refusing to delete canonical default-branch checkout."],
@@ -271,6 +309,7 @@ export default experimental_defineHostEntry({
           if (canonicalRepo) {
             return {
               status: "protected" as const,
+              protectedReason: "default-branch" as const,
               selector: matched.selector,
               path: matched.path,
               blockers: [
@@ -278,6 +317,39 @@ export default experimental_defineHostEntry({
               ],
             };
           }
+        }
+
+        // Verify cleanliness for every repository and nested task directly with
+        // fail-closed `git status` under a bounded aggregate budget: Workforest
+        // treats git-status errors as clean and only checks nested task branch
+        // merges, not dirty task files.
+        const gitDeadline = Date.now() + GIT_CLEANLINESS_BUDGET_MS;
+        const gitBlockers: string[] = [];
+        for (const repo of detail.repositories) {
+          const blocker = await checkWorkingTreeClean(
+            repo.name,
+            repo.path,
+            context.signal,
+            gitDeadline - Date.now(),
+          );
+          if (blocker) gitBlockers.push(blocker);
+        }
+        for (const task of detail.tasks) {
+          const blocker = await checkWorkingTreeClean(
+            `task ${task.selector}`,
+            task.path,
+            context.signal,
+            gitDeadline - Date.now(),
+          );
+          if (blocker) gitBlockers.push(blocker);
+        }
+        if (gitBlockers.length > 0) {
+          return {
+            status: "blocked" as const,
+            selector: matched.selector,
+            path: matched.path,
+            blockers: gitBlockers,
+          };
         }
 
         const preview = await workforest.preview(matched.selector, {
@@ -302,10 +374,8 @@ export default experimental_defineHostEntry({
 
         // Top-level worktrees and workspaces are always removed with non-forced `wf delete`
         // so dirty trees, unmerged branches, or unmerged nested tasks are never discarded.
-        let output: string;
         try {
-          output = await runCommand(["delete", matched.selector, "--json"], {
-            signal: context.signal,
+          await workforest.delete(matched.selector, {
             timeoutMs: 5 * 60 * 1000,
           });
         } catch (error) {
@@ -324,14 +394,6 @@ export default experimental_defineHostEntry({
           throw new Error(message);
         }
 
-        parseEnvelope(
-          extractJsonEnvelope(output),
-          z.object({
-            action: z.literal("deleted"),
-            selector: z.string().min(1),
-            path: z.string().startsWith("/"),
-          }),
-        );
         return {
           status: "deleted" as const,
           selector: matched.selector,

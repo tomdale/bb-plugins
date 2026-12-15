@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
+import { posix } from "node:path";
 import { z } from "zod";
 import {
   detailSchema,
@@ -8,6 +9,7 @@ import {
   previewSchema,
   templateSchema,
   type Detail,
+  type Entry,
   type Operation,
 } from "./contracts.js";
 
@@ -168,8 +170,66 @@ export function extractJsonEnvelope(output: string): string {
   return envelopeStart > 0 ? trimmed.slice(envelopeStart + 1).trim() : trimmed;
 }
 
+/**
+ * Unwraps the `error.message` field when `wf --json` exits non-zero with a
+ * JSON error envelope on stdout; otherwise returns the original error message.
+ */
+export function extractWfErrorMessage(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  try {
+    const parsed = JSON.parse(extractJsonEnvelope(raw)) as {
+      ok?: boolean;
+      error?: { message?: unknown };
+    };
+    if (parsed?.ok === false && typeof parsed.error?.message === "string") {
+      return parsed.error.message;
+    }
+  } catch {
+    // Plain text error output.
+  }
+  return raw;
+}
+
 export function isWithin(path: string, root: string): boolean {
   return path === root || path.startsWith(`${root.replace(/\/$/, "")}/`);
+}
+
+function trimTrailingSlashes(path: string): string {
+  const trimmed = path.trim();
+  if (trimmed === "/") return "/";
+  return trimmed.replace(/\/+$/u, "");
+}
+
+/** Returns the top-level Workforest entry containing `targetPath`, preferring the longest path. */
+export function findOwningEntry(
+  entries: readonly Entry[],
+  targetPath: string,
+): Entry | null {
+  const normalized = trimTrailingSlashes(targetPath);
+  let best: Entry | null = null;
+  let bestLength = -1;
+  for (const entry of entries) {
+    const entryPath = trimTrailingSlashes(entry.path);
+    if (entryPath.length > bestLength && isWithin(normalized, entryPath)) {
+      best = entry;
+      bestLength = entryPath.length;
+    }
+  }
+  return best;
+}
+
+/**
+ * Returns the directory where single-repository nested task lanes live beside
+ * their parent worktree: `<repo>/_tasks/<changeName>`.
+ */
+export function taskLaneRoot(
+  entry: Pick<Entry, "path" | "changeName">,
+): string {
+  return posix.join(
+    posix.dirname(trimTrailingSlashes(entry.path)),
+    "_tasks",
+    entry.changeName,
+  );
 }
 
 export function buildOperation(
@@ -226,6 +286,15 @@ export function createWorkforest(signal: AbortSignal) {
       parseEnvelope(
         await run(["delete", selector, "--dry-run", "--json"], options),
         previewSchema,
+      ),
+    delete: async (selector: string, options?: { timeoutMs?: number }) =>
+      parseEnvelope(
+        extractJsonEnvelope(await run(["delete", selector, "--json"], options)),
+        z.object({
+          action: z.literal("deleted"),
+          selector: z.string().min(1),
+          path: z.string().startsWith("/"),
+        }),
       ),
     logs: async (selector: string) => ({
       text: (await run(["init", "logs", selector])).slice(-24000),

@@ -1,4 +1,3 @@
-import { posix } from "node:path";
 import { z } from "zod";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
@@ -13,7 +12,12 @@ import {
   type Entry,
   type WorkforestSource,
 } from "./contracts.js";
-import { isWithin, resolveCheckout } from "./workforest.js";
+import {
+  findOwningEntry,
+  isWithin,
+  resolveCheckout,
+  taskLaneRoot,
+} from "./workforest.js";
 import { registerCoordination } from "./coordination.js";
 import { registerCleanup, type CleanupOptions } from "./cleanup.js";
 
@@ -75,7 +79,7 @@ export default function plugin(bb: BbPluginApi, options?: CleanupOptions) {
     },
     autoCleanupWorkspacesOnArchive: {
       type: "boolean",
-      label: "Clean up merged worktrees and workspaces after threads archive",
+      label: "Clean up safe worktrees and workspaces after threads archive",
       default: true,
     },
     archiveGraceMinutes: {
@@ -86,7 +90,8 @@ export default function plugin(bb: BbPluginApi, options?: CleanupOptions) {
     },
     retryUnmergedDays: {
       type: "number",
-      label: "Days to keep retrying archived checkouts blocked by unmerged PRs",
+      label:
+        "Days to keep retrying archived checkouts blocked by safety checks",
       default: 14,
       experimental_schema: z.number().int().min(0).max(90),
     },
@@ -104,7 +109,7 @@ export default function plugin(bb: BbPluginApi, options?: CleanupOptions) {
     },
     workspaceOrphanSweepMode: {
       type: "select",
-      label: "Periodic sweep for unreferenced merged worktrees and workspaces",
+      label: "Periodic sweep for unreferenced safe worktrees and workspaces",
       options: ["off", "preview", "auto"],
       default: "preview",
     },
@@ -166,13 +171,27 @@ export default function plugin(bb: BbPluginApi, options?: CleanupOptions) {
     string,
     { expires: number; result: ReturnType<typeof inventory> }
   >();
+  async function inventory(hostId: string) {
+    return host.call("inventory", null, { hostId });
+  }
+  async function cachedInventory(hostId: string) {
+    const now = options?.now ?? (() => Date.now());
+    const cached = inventoryCache.get(hostId);
+    if (cached && cached.expires > now()) return cached.result;
+    const result = inventory(hostId);
+    inventoryCache.set(hostId, { expires: now() + 10000, result });
+    try {
+      return await result;
+    } catch (error) {
+      inventoryCache.delete(hostId);
+      throw error;
+    }
+  }
   const coordination = registerCoordination(bb);
   const cleanup = registerCleanup(bb, host, readCleanupSettings, {
     ...options,
-    onMutated: (hostId) => {
-      inventoryCache.delete(hostId);
-      options?.onMutated?.(hostId);
-    },
+    cachedInventory,
+    invalidateInventory: (hostId) => inventoryCache.delete(hostId),
   });
   const sourceProjects = new Map<string, Promise<{ projectId: string }>>();
   async function sourceProject(hostId: string, sourceId: string) {
@@ -349,21 +368,6 @@ export default function plugin(bb: BbPluginApi, options?: CleanupOptions) {
     },
   });
 
-  async function inventory(hostId: string) {
-    return host.call("inventory", null, { hostId });
-  }
-  async function cachedInventory(hostId: string) {
-    const cached = inventoryCache.get(hostId);
-    if (cached && cached.expires > Date.now()) return cached.result;
-    const result = inventory(hostId);
-    inventoryCache.set(hostId, { expires: Date.now() + 10000, result });
-    try {
-      return await result;
-    } catch (error) {
-      inventoryCache.delete(hostId);
-      throw error;
-    }
-  }
   const pendingProjects = new Map<
     string,
     Promise<{ projectId: string; path: string }>
@@ -452,22 +456,15 @@ export default function plugin(bb: BbPluginApi, options?: CleanupOptions) {
       if (!environment.path)
         return { hostId: environment.hostId, entry: null, path: null };
       const data = await cachedInventory(environment.hostId);
-      const entries = [...data.repositories, ...data.workspaces].sort(
-        (a, b) => b.path.length - a.path.length,
-      );
-      let entry =
-        entries.find((entry) => isWithin(environment.path!, entry.path)) ??
-        null;
+      const entries = [...data.repositories, ...data.workspaces];
+      let entry = findOwningEntry(entries, environment.path!);
       // Single-repository lanes live beside their parent, under <repo>/_tasks/<change>.
       // The layout only narrows candidates; fresh Workforest metadata establishes ownership.
       if (!entry) {
         for (const candidate of entries.filter(
           (entry) =>
             entry.type === "worktree" &&
-            isWithin(
-              environment.path!,
-              posix.join(posix.dirname(entry.path), "_tasks", entry.changeName),
-            ),
+            isWithin(environment.path!, taskLaneRoot(entry)),
         )) {
           const detail = await host.call(
             "detail",
@@ -504,7 +501,7 @@ export default function plugin(bb: BbPluginApi, options?: CleanupOptions) {
         name: "cleanup",
         summary: "Inspect or run safe Workforest checkout cleanup",
         usage:
-          "bb workforest cleanup status <host-id> | run <host-id> [--dry-run] [--include-orphans] [--all-unused] [--kind review|worktree|workspace] [--selector <selector>]",
+          "bb workforest cleanup status <host-id> | run <host-id> [--dry-run] [--include-orphans] [--all-unused] [--kind review|worktree|workspace|all] [--selector <selector>]",
       },
     ],
     async run(argv) {
@@ -512,7 +509,7 @@ export default function plugin(bb: BbPluginApi, options?: CleanupOptions) {
       if (command === "cleanup") {
         const [subcommand, hostId, ...flags] = rest;
         const usage =
-          "Usage: bb workforest cleanup status <host-id> | run <host-id> [--dry-run] [--include-orphans] [--all-unused] [--kind review|worktree|workspace] [--selector <selector>]";
+          "Usage: bb workforest cleanup status <host-id> | run <host-id> [--dry-run] [--include-orphans] [--all-unused] [--kind review|worktree|workspace|all] [--selector <selector>]";
         if (
           !hostId ||
           (subcommand !== "status" && subcommand !== "run") ||
@@ -539,7 +536,18 @@ export default function plugin(bb: BbPluginApi, options?: CleanupOptions) {
               : flags[++i];
             if (!rawValue) return { exitCode: 1, stderr: usage };
             for (const part of rawValue.split(",")) {
-              const parsed = cleanupKindSchema.safeParse(part.trim());
+              const trimmed = part.trim();
+              if (trimmed === "all") {
+                for (const kind of [
+                  "review",
+                  "worktree",
+                  "workspace",
+                ] as const) {
+                  if (!parsedKinds.includes(kind)) parsedKinds.push(kind);
+                }
+                continue;
+              }
+              const parsed = cleanupKindSchema.safeParse(trimmed);
               if (!parsed.success) return { exitCode: 1, stderr: usage };
               if (!parsedKinds.includes(parsed.data)) {
                 parsedKinds.push(parsed.data);

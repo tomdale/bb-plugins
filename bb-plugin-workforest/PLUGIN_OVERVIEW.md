@@ -8,12 +8,12 @@ creation, and task lanes. A thread-header shortcut and side panel keep the
 current checkout's context close to the conversation.
 
 Expose Workforest templates, repositories, and existing checkouts through BB's
-native environment picker. BB owns thread creation while Workforest remains the
-lifecycle authority; BB does not create a second worktree.
+native environment picker without creating duplicate BB worktrees.
 
-Commands run on the explicitly selected BB machine through host RPC. Mutations
-are validated and bounded. Cleanup checks are read-only, and force deletion is
-not offered.
+Commands run on the explicitly selected BB machine through host RPC, where the
+host validates and bounds every mutation. Post-archive cleanup removes unused
+PR review worktrees and runs non-forced `wf delete` on safe, unreferenced
+worktrees and workspaces after a configurable grace period.
 
 Requires Workforest installed on the selected machine and BB 0.42+ / Plugin SDK
 0.4.47+.

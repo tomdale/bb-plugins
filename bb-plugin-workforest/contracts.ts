@@ -4,7 +4,7 @@ import { z } from "zod";
 export const id = z.string().min(1).max(200);
 export const selector = z
   .string()
-  .regex(/^[a-zA-Z0-9_][a-zA-Z0-9_.+-]*\/[a-zA-Z0-9_][a-zA-Z0-9_.+-]*$/);
+  .regex(/^[a-zA-Z0-9_][a-zA-Z0-9_.+#-]*\/[a-zA-Z0-9_][a-zA-Z0-9_.+#-]*$/);
 export const slug = z
   .string()
   .max(80)
@@ -131,6 +131,12 @@ export const reviewWorktreeSchema = z.object({
 export type ReviewWorktree = z.infer<typeof reviewWorktreeSchema>;
 export const cleanupKindSchema = z.enum(["review", "worktree", "workspace"]);
 export type CleanupKind = z.infer<typeof cleanupKindSchema>;
+export const protectedReasonSchema = z.enum([
+  "default-branch",
+  "project-source",
+  "stale",
+]);
+export type ProtectedReason = z.infer<typeof protectedReasonSchema>;
 export const deleteReviewResultSchema = z.object({
   status: z.enum(["deleted", "dry-run", "already-removed"]),
   selector: z.string().min(1).max(200),
@@ -148,6 +154,7 @@ export const deleteEntryResultSchema = z.object({
   selector,
   path: absolutePath,
   blockers: z.array(z.string()),
+  protectedReason: protectedReasonSchema.optional(),
 });
 export type DeleteEntryResult = z.infer<typeof deleteEntryResultSchema>;
 export const cleanupSettingsSchema = z.object({
@@ -169,6 +176,7 @@ export const cleanupQueueItemSchema = z.object({
   source: z.string().min(1).max(80),
   dueAt: z.number(),
   attempts: z.number().int().nonnegative(),
+  blockedAttempts: z.number().int().nonnegative(),
   lastError: z.string().nullable(),
   createdAt: z.number(),
   updatedAt: z.number(),
@@ -199,9 +207,7 @@ export const cleanupEntryStatusSchema = z.object({
   state: z.string(),
   modifiedAtMs: z.number(),
   inUse: z.boolean(),
-  protectedReason: z
-    .enum(["default-branch", "project-source", "stale"])
-    .nullable(),
+  protectedReason: protectedReasonSchema.nullable(),
   queuedDueAt: z.number().nullable(),
   lastBlocker: z.string().nullable(),
 });
@@ -246,7 +252,7 @@ export const cleanupRunResultSchema = z.object({
       kind: cleanupKindSchema,
       selector: z.string(),
       path: absolutePath,
-      reason: z.string(),
+      reason: protectedReasonSchema,
     }),
   ),
   alreadyRemoved: z.array(
@@ -271,6 +277,10 @@ export const hostContract = defineRpcContract({
   ensureSource: { input: z.object({ sourceId: id }), output: sourceSchema },
   inventory: { input: z.null(), output: inventorySchema },
   reviews: { input: z.null(), output: z.array(reviewWorktreeSchema) },
+  canonicalizePaths: {
+    input: z.object({ paths: z.array(absolutePath).max(4000) }).strict(),
+    output: z.record(z.string(), absolutePath),
+  },
   deleteReview: {
     input: z
       .object({
@@ -369,7 +379,7 @@ export const rpcContract = defineRpcContract({
         includeOrphans: z.boolean().optional(),
         allUnused: z.boolean().optional(),
         kinds: z.array(cleanupKindSchema).min(1).optional(),
-        selector: z.string().min(1).max(200).optional(),
+        selector: z.string().trim().min(1).max(200).optional(),
       })
       .strict(),
     output: cleanupRunResultSchema,

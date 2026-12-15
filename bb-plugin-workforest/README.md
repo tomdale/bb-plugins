@@ -31,10 +31,10 @@ execution settings, with accept-edits as the permission fallback.
 
 Workers report results and blockers to the parent using `bb thread tell`.
 Coordinators inspect child output and coordinate explicit branch integration
-before cross-repository verification. Task worktrees are retained after failures
-and thread archival; Workforest owns deletion. Role instructions guide behavior,
-not filesystem permissions. Checkout conflict checks cover current BB threads;
-external tools can still access the same files.
+before cross-repository verification. Nested task worktrees are not deleted
+automatically when a child thread archives; remove them with `wf task delete`.
+Role instructions guide behavior, not filesystem permissions. Checkout conflict
+checks cover current BB threads; external tools can still access the same files.
 
 Workspace selection records directory identity locally so coordinator tools can
 be selected synchronously before runtime startup. Environment-provider creation
@@ -49,8 +49,7 @@ before acquiring the role.
   repositories on a connected machine. Selecting a source creates or reuses its
   group-root BB project and selects the Workforest environment provider. Choose
   or create an instance in the environment control. The draft is preserved;
-  source selection creates no checkout or thread. Workforest owns checkout
-  deletion.
+  source selection creates no checkout or thread.
 - **Workforest sidebar page:** compact repository/workspace groups with
   five-change previews, expand/collapse, search across member repositories and
   paths, type and needs-attention filters, and recency/name sorting. The
@@ -71,9 +70,9 @@ before acquiring the role.
 - **Setup operations:** inspect recorded logs and retry failed setup.
   Long-running operations stay on the host with a worker lease, with bounded
   recent results in the UI.
-- **Cleanup safety:** run Workforest's dry-run checks and review blockers.
-  Deletion is deliberately left to `wf delete` after stopping agents; the plugin
-  never force-deletes or archives unrelated BB threads.
+- **Cleanup safety:** run Workforest's dry-run checks and review blockers in
+  the detail panel. Automated cleanup runs separately through background
+  schedules and the CLI (see **Cleanup** below).
 
 ## Requirements
 
@@ -102,21 +101,70 @@ npm run build
 bb plugin types --check
 ```
 
+## Cleanup
+
+The plugin tracks PR review worktrees and top-level Workforest worktrees and
+workspaces visited by BB threads across directory switches. When a thread
+archives or deletes, the plugin queues those checkouts for removal after a
+grace period (`archiveGraceMinutes`, default 15 minutes). Unarchiving the
+thread or opening another thread in the same checkout cancels the queued entry.
+
+Deletion uses different modes for disposable review checkouts and authored work:
+
+- **Top-level worktrees and workspaces:** the host runs non-forced
+  `wf delete <selector> --json` after verifying repository and nested-task
+  cleanliness with `git status --porcelain` and checking Workforest's dry-run
+  preview. The plugin leaves blocked checkouts (dirty working trees, unmerged
+  branches, or unmerged nested tasks) on disk and retries them after 1 hour,
+  then every 6 hours, until `retryUnmergedDays` (default 14 days) elapses.
+- **PR review worktrees** (`<reviews>/<repo>/pr-<number>`): the host runs
+  `wf delete --force --json` inside the review directory because review
+  checkouts hold no authored work and can accumulate stale checkout files.
+  The plugin excludes persistent `<reviews>/<repo>/<repo>` base review
+  workspaces.
+- **Nested task lanes** (`_tasks/<change>/<slug>`): the plugin never deletes
+  nested task lanes automatically.
+
+Before every delete, the plugin verifies that no unarchived BB thread (primary
+environment, plus linked work environments when exposed by the BB server), open
+BB terminal (host-path or environment-scoped), sibling `_tasks/<change>` lane,
+or BB project pinned at or inside the checkout references the path, resolving
+symlinks on the host. The plugin never removes canonical default-branch
+checkouts (`main`, `master`, or a worktree whose change name or checked-out
+branch matches its repository's default branch) or stale entries.
+
+Configure cleanup in BB **Settings → Plugins → Workforest**:
+
+- `autoCleanupReviewsOnArchive` (default `true`) and
+  `autoCleanupWorkspacesOnArchive` (default `true`) toggle post-archive queues.
+- `archiveGraceMinutes` (default `15`) and `retryUnmergedDays` (default `14`)
+  control the archive delay and blocked-checkout retry window.
+- `reviewOrphanSweepMode` and `workspaceOrphanSweepMode` (`off`, `preview`, or
+  `auto`; default `preview`) control the daily sweep (`03:17`) for unreferenced
+  checkouts older than `reviewOrphanMinAgeDays` / `workspaceOrphanMinAgeDays`
+  (default `7` days).
+
 ## CLI
 
-Read-only, bounded output. Resolve machine IDs with `bb machine list`.
+Resolve machine IDs with `bb machine list`.
 
 ```sh
 bb workforest list <host-id>
 bb workforest status <host-id> <group/name>
+bb workforest cleanup status <host-id>
+bb workforest cleanup run <host-id> [--dry-run] [--include-orphans] [--all-unused] [--kind review|worktree|workspace|all] [--selector <selector>]
 ```
+
+Omitting `--kind` (without `--selector`) scopes `bb workforest cleanup run` to
+PR review worktrees. Pass `--kind worktree`, `--kind workspace`, `--kind all`,
+or `--selector <group/name>` to include top-level checkouts.
 
 ## Ownership and safety
 
-Workforest owns Git worktrees, workspace metadata, setup, branch policy, and
+Workforest manages Git worktrees, workspace metadata, setup, branch policy, and
 integration checks. BB sees existing checkouts as attached environments and
-newly-created checkouts as provider-owned environments. BB owns thread creation;
-Workforest remains the authority for checkout lifecycle and deletion.
+newly-created checkouts as provider-owned environments. BB manages thread
+creation while cleanup runs through `wf delete` on the host machine.
 
 All CLI execution uses argv arrays with `shell: false`; selectors, names, source
 forms, and operation kinds are validated. Task directories come from fresh
@@ -128,19 +176,20 @@ Refresh status before retrying an interrupted operation.
 
 Polling runs only while UI consumers are mounted (inventory/detail 10s,
 operations 3s, thread links 30s); effects discard late results and reconnects
-refresh data. Recent operation history is in-memory and can disappear after
-host-worker eviction/reload. Durable state stays in Workforest. Failed host
-operations are shown explicitly, without converting failure into an empty
-successful inventory.
+refresh data. Recent operation history lives in memory and can disappear after
+host-worker eviction or reload. The plugin stores cleanup queues, tracked
+paths, and recent cleanup history in SQLite. The UI shows failed host
+operations explicitly, without converting failure into an empty successful
+inventory.
 
-Cleanup preview is not a BB-agent activity check. Workforest's clean/integrated
-checks do not prove that no agent still uses a checkout. Stop relevant agents
-before invoking deletion yourself.
+The UI cleanup preview button checks Workforest safety alone and does not check
+BB thread activity. Stop active external tools before invoking `wf delete`
+manually.
 
 ## Current limits
 
-- No force-delete, automatic cleanup, thread migration, PR review creation,
-  template editing, or cache repair UI.
+- No interactive cleanup UI panel, nested task lane auto-cleanup, thread
+  migration, PR review creation, template editing, or cache repair UI.
 - Thread launch uses project defaults; change provider/model/permissions in BB's
   project/thread controls. The host's native new-thread composer cannot preserve
   an explicit unmanaged checkout path, so this plugin uses an explicit-path

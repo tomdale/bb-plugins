@@ -10,24 +10,36 @@ import {
   type CleanupStatus,
   type Entry,
   type Inventory,
+  type ProtectedReason,
   type ReviewWorktree,
   hostContract,
 } from "./contracts.js";
-import { isProtectedChangeName, isWithin } from "./workforest.js";
+import {
+  findOwningEntry,
+  isProtectedChangeName,
+  isWithin,
+  taskLaneRoot,
+} from "./workforest.js";
 
 const ALL_CLEANUP_KINDS: readonly CleanupKind[] = [
   "review",
   "worktree",
   "workspace",
 ];
+const DEFAULT_MANUAL_KINDS: readonly CleanupKind[] = ["review"];
 const BACKOFF_MINUTES = [5, 15, 60, 360] as const;
 const BLOCKED_RETRY_MINUTES = [60, 360] as const;
-const MAX_ATTEMPTS = 10;
+const MAX_TRANSIENT_ATTEMPTS = 10;
 const MAX_HISTORY_ROWS = 200;
 const DISCOVERY_CACHE_TTL_MS = 10_000;
-const DELETE_REVIEW_TIMEOUT_MS = 5 * 60 * 1000;
-const DELETE_ENTRY_TIMEOUT_MS = 6 * 60 * 1000;
+const DELETE_REVIEW_TIMEOUT_MS = 6 * 60 * 1000;
+// Exceeds the bounded sequential sum of host steps (inventory/config 24s +
+// detail 60s + bounded git cleanliness checks 60s + preview 120s + non-forced
+// wf delete 300s = 564s) with transport margin.
+const DELETE_ENTRY_TIMEOUT_MS = 12 * 60 * 1000;
 const THREAD_PAGE_SIZE = 500;
+const ENV_PAGE_SIZE = 500;
+const CANONICALIZE_BATCH_SIZE = 4000;
 
 function createHostClient(bb: BbPluginApi) {
   return bb.hosts.experimental_client({ contract: hostContract });
@@ -50,6 +62,7 @@ interface QueueRow {
   source: string;
   due_at: number;
   attempts: number;
+  blocked_attempts: number;
   last_error: string | null;
   created_at: number;
   updated_at: number;
@@ -69,10 +82,18 @@ interface HistoryRow {
 interface ProtectedState {
   livePaths: string[];
   projectSources: string[];
+  canonical: Map<string, string>;
 }
+
+type UnifiedDeleteOutcome =
+  | { status: "deleted" | "dry-run" | "already-removed" }
+  | { status: "blocked"; blockers: string[] }
+  | { status: "protected"; reason: ProtectedReason; blockers: string[] };
 
 export interface CleanupOptions {
   now?: () => number;
+  cachedInventory?: (hostId: string) => Promise<Inventory>;
+  invalidateInventory?: (hostId: string) => void;
   onMutated?: (hostId: string) => void;
 }
 
@@ -98,12 +119,15 @@ function entryCleanupKind(
   return entry.type === "worktree" ? "worktree" : "workspace";
 }
 
-function siblingTasksRoot(entry: Pick<Entry, "path" | "changeName">): string {
-  return posix.join(
-    posix.dirname(normalizePath(entry.path)),
-    "_tasks",
-    entry.changeName,
-  );
+function isNotFoundError(error: unknown): boolean {
+  const err = error as {
+    status?: unknown;
+    statusCode?: unknown;
+    code?: unknown;
+  } | null;
+  if (typeof err?.status === "number") return err.status === 404;
+  if (typeof err?.statusCode === "number") return err.statusCode === 404;
+  return err?.code === "not_found" || err?.code === "environment_not_found";
 }
 
 function mapQueueRow(row: QueueRow): CleanupQueueItem {
@@ -115,6 +139,7 @@ function mapQueueRow(row: QueueRow): CleanupQueueItem {
     source: row.source,
     dueAt: row.due_at,
     attempts: row.attempts,
+    blockedAttempts: row.blocked_attempts ?? 0,
     lastError: row.last_error,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -132,6 +157,21 @@ function mapHistoryRow(row: HistoryRow): CleanupHistoryItem {
     detail: row.detail,
     finishedAt: row.finished_at,
   };
+}
+
+function isWithinResolved(
+  candidate: string,
+  root: string,
+  canonical: ReadonlyMap<string, string>,
+): boolean {
+  const normCandidate = normalizePath(candidate);
+  const normRoot = normalizePath(root);
+  if (isWithin(normCandidate, normRoot)) return true;
+  const canonCandidate = normalizePath(
+    canonical.get(normCandidate) ?? normCandidate,
+  );
+  const canonRoot = normalizePath(canonical.get(normRoot) ?? normRoot);
+  return isWithin(canonCandidate, canonRoot);
 }
 
 export function registerCleanup(
@@ -161,6 +201,7 @@ export function registerCleanup(
       source TEXT NOT NULL,
       due_at INTEGER NOT NULL,
       attempts INTEGER NOT NULL DEFAULT 0,
+      blocked_attempts INTEGER NOT NULL DEFAULT 0,
       last_error TEXT,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
@@ -179,12 +220,26 @@ export function registerCleanup(
       finished_at INTEGER NOT NULL
     );
   `);
+  // Additive migration for databases created before `blocked_attempts` was tracked separately.
+  // Conservatively migrate previously attempted non-review rows into blocked retry state so
+  // expiration still applies and historical blocked attempts do not exhaust transient retries.
+  const queueCols = db
+    .prepare(`PRAGMA table_info(cleanup_queue)`)
+    .all() as Array<{ name: string }>;
+  if (!queueCols.some((col) => col.name === "blocked_attempts")) {
+    db.exec(`
+      ALTER TABLE cleanup_queue ADD COLUMN blocked_attempts INTEGER NOT NULL DEFAULT 0;
+      UPDATE cleanup_queue
+      SET blocked_attempts = attempts, attempts = 0
+      WHERE kind != 'review' AND attempts > 0;
+    `);
+  }
 
   const reviewCache = new Map<
     string,
     { expires: number; promise: Promise<ReviewWorktree[]> }
   >();
-  const inventoryCache = new Map<
+  const localInventoryCache = new Map<
     string,
     { expires: number; promise: Promise<Inventory> }
   >();
@@ -207,7 +262,8 @@ export function registerCleanup(
 
   function invalidateHostCaches(hostId: string) {
     reviewCache.delete(hostId);
-    inventoryCache.delete(hostId);
+    localInventoryCache.delete(hostId);
+    options.invalidateInventory?.(hostId);
     options.onMutated?.(hostId);
   }
 
@@ -228,17 +284,18 @@ export function registerCleanup(
   }
 
   async function cachedInventory(hostId: string): Promise<Inventory> {
-    const cached = inventoryCache.get(hostId);
+    if (options.cachedInventory) return options.cachedInventory(hostId);
+    const cached = localInventoryCache.get(hostId);
     if (cached && cached.expires > now()) return cached.promise;
     const promise = host.call("inventory", null, { hostId });
-    inventoryCache.set(hostId, {
+    localInventoryCache.set(hostId, {
       expires: now() + DISCOVERY_CACHE_TTL_MS,
       promise,
     });
     try {
       return await promise;
     } catch (error) {
-      inventoryCache.delete(hostId);
+      localInventoryCache.delete(hostId);
       throw error;
     }
   }
@@ -312,14 +369,18 @@ export function registerCleanup(
   ): Promise<Entry | null> {
     const inv = await cachedInventory(hostId);
     const normalized = normalizePath(envPath);
-    const entries = [...inv.repositories, ...inv.workspaces].sort(
-      (a, b) => b.path.length - a.path.length,
+    const matched = findOwningEntry(
+      [...inv.repositories, ...inv.workspaces],
+      normalized,
     );
-    const matched =
-      entries.find((entry) =>
-        isWithin(normalized, normalizePath(entry.path)),
-      ) ?? null;
     if (!matched || isProtectedChangeName(matched.changeName)) return null;
+    // Delegated child threads inside a workspace's `_tasks/` lane do not own the parent workspace.
+    if (
+      matched.type !== "worktree" &&
+      isWithin(normalized, posix.join(normalizePath(matched.path), "_tasks"))
+    ) {
+      return null;
+    }
     return matched;
   }
 
@@ -332,13 +393,36 @@ export function registerCleanup(
 
   function clearPathTracking(hostId: string, path: string) {
     const normalized = normalizePath(path);
-    db.prepare(`DELETE FROM cleanup_queue WHERE host_id = ? AND path = ?`).run(
-      hostId,
-      normalized,
-    );
+    cancelQueuedPath(hostId, normalized);
     db.prepare(
       `DELETE FROM cleanup_tracked_paths WHERE host_id = ? AND path = ?`,
     ).run(hostId, normalized);
+  }
+
+  function rescheduleQueueRow(
+    hostId: string,
+    path: string,
+    next: {
+      attempts: number;
+      blockedAttempts: number;
+      error: string;
+      dueAt: number;
+      updatedAt: number;
+    },
+  ) {
+    db.prepare(
+      `UPDATE cleanup_queue
+       SET attempts = ?, blocked_attempts = ?, last_error = ?, due_at = ?, updated_at = ?
+       WHERE host_id = ? AND path = ?`,
+    ).run(
+      next.attempts,
+      next.blockedAttempts,
+      next.error,
+      next.dueAt,
+      next.updatedAt,
+      hostId,
+      normalizePath(path),
+    );
   }
 
   function upsertTrackedPath(
@@ -365,15 +449,18 @@ export function registerCleanup(
   }) {
     const ts = now();
     const path = normalizePath(entry.path);
+    // Refresh `created_at` on re-archive so the `retryUnmergedDays` window starts
+    // from the latest archive event rather than an older abandoned cycle.
     db.prepare(
-      `INSERT INTO cleanup_queue (host_id, path, kind, selector, source, due_at, attempts, last_error, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)
+      `INSERT INTO cleanup_queue (host_id, path, kind, selector, source, due_at, attempts, blocked_attempts, last_error, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, 0, NULL, ?, ?)
        ON CONFLICT (host_id, path) DO UPDATE SET
          kind = excluded.kind,
          selector = excluded.selector,
          source = excluded.source,
          due_at = MAX(cleanup_queue.due_at, excluded.due_at),
          attempts = 0,
+         blocked_attempts = 0,
          last_error = NULL,
          created_at = excluded.created_at,
          updated_at = excluded.updated_at`,
@@ -391,7 +478,7 @@ export function registerCleanup(
 
   async function observeThread(
     thread: ThreadLike,
-    options: { cancelQueueIfLive: boolean },
+    observeOptions: { cancelQueueIfLive: boolean },
   ): Promise<{ hostId: string; path: string; kind: CleanupKind }[]> {
     const envs = await threadEnvironments(thread);
     const matched: { hostId: string; path: string; kind: CleanupKind }[] = [];
@@ -405,7 +492,7 @@ export function registerCleanup(
       if (review) {
         upsertTrackedPath(env.hostId, review.path, thread.id, "review");
         if (
-          options.cancelQueueIfLive &&
+          observeOptions.cancelQueueIfLive &&
           !thread.archivedAt &&
           !thread.deletedAt
         ) {
@@ -429,7 +516,7 @@ export function registerCleanup(
       const kind = entryCleanupKind(entry);
       upsertTrackedPath(env.hostId, entry.path, thread.id, kind);
       if (
-        options.cancelQueueIfLive &&
+        observeOptions.cancelQueueIfLive &&
         !thread.archivedAt &&
         !thread.deletedAt
       ) {
@@ -542,16 +629,17 @@ export function registerCleanup(
 
   async function collectProtectedPaths(
     hostId: string,
+    candidatePaths: readonly string[] = [],
   ): Promise<ProtectedState> {
     const livePaths: string[] = [];
     const projectSources: string[] = [];
 
-    // 1. All unarchived, non-deleted BB threads on this host (fail closed on SDK error).
+    // 1. All unarchived, non-deleted BB threads across hosts so cross-host
+    // linked work environments on `hostId` are never missed (fail closed on SDK error).
     const extraEnvIds = new Set<string>();
     let offset = 0;
     while (true) {
       const page = await bb.sdk.threads.list({
-        hostId,
         archived: false,
         includeHidden: true,
         limit: THREAD_PAGE_SIZE,
@@ -559,11 +647,25 @@ export function registerCleanup(
       });
       for (const thread of page) {
         if (thread.archivedAt !== null || thread.deletedAt !== null) continue;
+        const primaryHostId = (thread as { environmentHostId?: string | null })
+          .environmentHostId;
         const envPath = (thread as { environmentPath?: string | null })
           .environmentPath;
-        if (typeof envPath === "string" && envPath.trim()) {
+        if (
+          primaryHostId === hostId &&
+          typeof envPath === "string" &&
+          envPath.trim()
+        ) {
           livePaths.push(normalizePath(envPath));
+        } else if (
+          (!primaryHostId || primaryHostId === hostId) &&
+          !envPath &&
+          thread.environmentId
+        ) {
+          extraEnvIds.add(thread.environmentId);
         }
+        // Feature-detect `workEnvironmentIds` returned by BB servers that support
+        // linked work environments (pinned SDK 0.6.9 types predate this field).
         const workEnvIds = (
           thread as { workEnvironmentIds?: readonly string[] }
         ).workEnvironmentIds;
@@ -586,8 +688,8 @@ export function registerCleanup(
         ) {
           livePaths.push(normalizePath(env.path));
         }
-      } catch {
-        // Ignore missing environments.
+      } catch (error) {
+        if (!isNotFoundError(error)) throw error;
       }
     }
 
@@ -605,28 +707,114 @@ export function registerCleanup(
       }
     }
 
-    // 3. Open BB terminals on this host (best-effort; skipped if harness/build omits terminals.list).
+    // 3. Open BB terminals on this host (typed `{ sessions }` SDK contract; fail closed on error).
+    const envTerminalCandidates: Array<{ id: string; path: string }> = [];
     if (typeof bb.sdk.terminals?.list === "function") {
-      try {
-        const terminals = await bb.sdk.terminals.list({
-          scope: { kind: "host_path", hostId },
-        });
-        const list = Array.isArray(terminals)
-          ? terminals
-          : ((terminals as { terminals?: unknown[] } | null)?.terminals ?? []);
-        for (const raw of list) {
-          const term = raw as { cwd?: string | null; status?: string | null };
-          if (term.status === "exited" || term.status === "closed") continue;
-          if (typeof term.cwd === "string" && term.cwd.trim()) {
-            livePaths.push(normalizePath(term.cwd));
-          }
+      const hostTerminals = await bb.sdk.terminals.list({
+        scope: { kind: "host_path", hostId },
+      });
+      for (const session of hostTerminals.sessions) {
+        if (session.status === "exited") continue;
+        if (
+          typeof session.initialCwd === "string" &&
+          session.initialCwd.trim()
+        ) {
+          livePaths.push(normalizePath(session.initialCwd));
         }
-      } catch {
-        // Best-effort only when terminals API is unavailable.
+      }
+
+      // `host_path` scope excludes threadless environment-scoped sessions; check those too.
+      if (
+        candidatePaths.length > 0 &&
+        typeof bb.sdk.environments?.list === "function"
+      ) {
+        let envOffset = 0;
+        while (true) {
+          const envPage = await bb.sdk.environments.list({
+            hostId,
+            limit: ENV_PAGE_SIZE,
+            offset: envOffset,
+          });
+          for (const env of envPage) {
+            if (
+              env.hostId === hostId &&
+              env.status !== "destroyed" &&
+              typeof env.path === "string" &&
+              env.path.trim()
+            ) {
+              envTerminalCandidates.push({
+                id: env.id,
+                path: normalizePath(env.path),
+              });
+            }
+          }
+          if (envPage.length < ENV_PAGE_SIZE) break;
+          envOffset += envPage.length;
+        }
       }
     }
 
-    return { livePaths, projectSources };
+    async function canonicalizeInto(
+      paths: Iterable<string>,
+      target: Map<string, string>,
+    ): Promise<void> {
+      const unique = [...new Set(paths)];
+      for (let i = 0; i < unique.length; i += CANONICALIZE_BATCH_SIZE) {
+        const chunk = unique.slice(i, i + CANONICALIZE_BATCH_SIZE);
+        const resolved = await host.call(
+          "canonicalizePaths",
+          { paths: chunk },
+          { hostId },
+        );
+        for (const [key, value] of Object.entries(resolved)) {
+          target.set(normalizePath(key), normalizePath(value));
+        }
+      }
+    }
+
+    // 4. Canonicalize candidate and protected paths on the host so symlinked aliases match.
+    const pathsToCanonicalize = new Set<string>();
+    for (const p of candidatePaths) pathsToCanonicalize.add(normalizePath(p));
+    for (const p of livePaths) pathsToCanonicalize.add(p);
+    for (const p of projectSources) pathsToCanonicalize.add(p);
+    for (const env of envTerminalCandidates) pathsToCanonicalize.add(env.path);
+
+    const canonical = new Map<string, string>();
+    await canonicalizeInto(pathsToCanonicalize, canonical);
+
+    // Query environment-scoped terminals only for environments overlapping candidate paths.
+    if (
+      envTerminalCandidates.length > 0 &&
+      typeof bb.sdk.terminals?.list === "function"
+    ) {
+      const normalizedCandidates = candidatePaths.map(normalizePath);
+      const relevantEnvs = envTerminalCandidates.filter((env) =>
+        normalizedCandidates.some((candidate) =>
+          isWithinResolved(env.path, candidate, canonical),
+        ),
+      );
+      const newlyDiscoveredPaths = new Set<string>();
+      for (const env of relevantEnvs) {
+        const envTerminals = await bb.sdk.terminals.list({
+          scope: { kind: "environment", environmentId: env.id },
+        });
+        for (const session of envTerminals.sessions) {
+          if (session.status === "exited") continue;
+          livePaths.push(env.path);
+          if (
+            typeof session.initialCwd === "string" &&
+            session.initialCwd.trim()
+          ) {
+            const cwd = normalizePath(session.initialCwd);
+            livePaths.push(cwd);
+            if (!canonical.has(cwd)) newlyDiscoveredPaths.add(cwd);
+          }
+        }
+      }
+      await canonicalizeInto(newlyDiscoveredPaths, canonical);
+    }
+
+    return { livePaths, projectSources, canonical };
   }
 
   function isProjectSourcePinned(
@@ -637,56 +825,139 @@ export function registerCleanup(
     // Only project sources at or inside `targetPath` pin it; parent Workforest group-root
     // projects (e.g. `<workspaces>/<template>`) must not block deleting child checkouts.
     return state.projectSources.some((sourcePath) =>
-      isWithin(sourcePath, normalized),
+      isWithinResolved(sourcePath, normalized, state.canonical),
     );
   }
 
   function isReviewInUse(reviewPath: string, state: ProtectedState): boolean {
     const normalized = normalizePath(reviewPath);
     return (
-      state.livePaths.some((livePath) => isWithin(livePath, normalized)) ||
-      isProjectSourcePinned(normalized, state)
+      state.livePaths.some((livePath) =>
+        isWithinResolved(livePath, normalized, state.canonical),
+      ) || isProjectSourcePinned(normalized, state)
     );
   }
 
   function isEntryInUse(entry: Entry, state: ProtectedState): boolean {
     const normalized = normalizePath(entry.path);
     if (
-      state.livePaths.some((livePath) => isWithin(livePath, normalized)) ||
+      state.livePaths.some((livePath) =>
+        isWithinResolved(livePath, normalized, state.canonical),
+      ) ||
       isProjectSourcePinned(normalized, state)
     ) {
       return true;
     }
     // Single-repository nested task lanes live beside their parent under `<repo>/_tasks/<change>`.
     if (entry.type === "worktree") {
-      const tasksRoot = siblingTasksRoot(entry);
+      const tasksRoot = taskLaneRoot(entry);
       return (
-        state.livePaths.some((livePath) => isWithin(livePath, tasksRoot)) ||
+        state.livePaths.some((livePath) =>
+          isWithinResolved(livePath, tasksRoot, state.canonical),
+        ) ||
         state.projectSources.some((sourcePath) =>
-          isWithin(sourcePath, tasksRoot),
+          isWithinResolved(sourcePath, tasksRoot, state.canonical),
         )
       );
     }
     return false;
   }
 
-  function entryProtectedReason(
+  function assessEntry(
     entry: Entry,
     state: ProtectedState,
-  ): CleanupEntryStatus["protectedReason"] {
-    if (isProtectedChangeName(entry.changeName)) return "default-branch";
-    if (entry.state !== "ready") return "stale";
-    if (isProjectSourcePinned(entry.path, state)) return "project-source";
-    return null;
+  ): {
+    hardProtectedReason: "default-branch" | "stale" | null;
+    statusProtectedReason: ProtectedReason | null;
+    inUse: boolean;
+  } {
+    const inUse = isEntryInUse(entry, state);
+    if (isProtectedChangeName(entry.changeName)) {
+      return {
+        hardProtectedReason: "default-branch",
+        statusProtectedReason: "default-branch",
+        inUse,
+      };
+    }
+    if (entry.state !== "ready") {
+      return {
+        hardProtectedReason: "stale",
+        statusProtectedReason: "stale",
+        inUse,
+      };
+    }
+    return {
+      hardProtectedReason: null,
+      statusProtectedReason: isProjectSourcePinned(entry.path, state)
+        ? "project-source"
+        : null,
+      inUse,
+    };
+  }
+
+  function candidatePathsFor(
+    reviews: readonly ReviewWorktree[],
+    entries: readonly Entry[],
+    extraPaths: readonly string[] = [],
+  ): string[] {
+    const paths: string[] = [];
+    for (const review of reviews) paths.push(normalizePath(review.path));
+    for (const entry of entries) {
+      paths.push(normalizePath(entry.path));
+      if (entry.type === "worktree") paths.push(taskLaneRoot(entry));
+    }
+    for (const extra of extraPaths) paths.push(normalizePath(extra));
+    return paths;
+  }
+
+  async function executeHostDelete(
+    hostId: string,
+    target: { kind: CleanupKind; selector: string; path: string },
+    dryRun: boolean,
+  ): Promise<UnifiedDeleteOutcome> {
+    if (target.kind === "review") {
+      const outcome = await host.call(
+        "deleteReview",
+        { path: target.path, ...(dryRun ? { dryRun: true } : {}) },
+        { hostId, timeoutMs: DELETE_REVIEW_TIMEOUT_MS },
+      );
+      return { status: outcome.status };
+    }
+    const outcome = await host.call(
+      "deleteEntry",
+      {
+        selector: target.selector,
+        path: target.path,
+        ...(dryRun ? { dryRun: true } : {}),
+      },
+      { hostId, timeoutMs: DELETE_ENTRY_TIMEOUT_MS },
+    );
+    if (outcome.status === "blocked") {
+      return { status: "blocked", blockers: outcome.blockers };
+    }
+    if (outcome.status === "protected") {
+      return {
+        status: "protected",
+        reason: outcome.protectedReason ?? "default-branch",
+        blockers: outcome.blockers,
+      };
+    }
+    return { status: outcome.status };
   }
 
   async function status(hostId: string): Promise<CleanupStatus> {
-    const [settings, reviews, inv, protectedState] = await Promise.all([
+    const [settings, reviews, inv] = await Promise.all([
       getSettings(),
       host.call("reviews", null, { hostId }),
       host.call("inventory", null, { hostId }),
-      collectProtectedPaths(hostId),
     ]);
+    const allEntries = [...inv.repositories, ...inv.workspaces].sort(
+      (a, b) => b.modifiedAtMs - a.modifiedAtMs,
+    );
+    const protectedState = await collectProtectedPaths(
+      hostId,
+      candidatePathsFor(reviews, allEntries),
+    );
     const queueRows = db
       .prepare(
         `SELECT * FROM cleanup_queue WHERE host_id = ? ORDER BY due_at ASC`,
@@ -700,9 +971,6 @@ export function registerCleanup(
     const queueByPath = new Map(
       queueRows.map((row) => [normalizePath(row.path), row]),
     );
-    const allEntries = [...inv.repositories, ...inv.workspaces].sort(
-      (a, b) => b.modifiedAtMs - a.modifiedAtMs,
-    );
     return {
       hostId,
       settings,
@@ -714,6 +982,7 @@ export function registerCleanup(
       })),
       entries: allEntries.map((entry) => {
         const queued = queueByPath.get(normalizePath(entry.path));
+        const assessment = assessEntry(entry, protectedState);
         return {
           selector: entry.selector,
           kind: entryCleanupKind(entry),
@@ -723,11 +992,11 @@ export function registerCleanup(
           path: entry.path,
           state: entry.state,
           modifiedAtMs: entry.modifiedAtMs,
-          inUse: isEntryInUse(entry, protectedState),
-          protectedReason: entryProtectedReason(entry, protectedState),
+          inUse: assessment.inUse,
+          protectedReason: assessment.statusProtectedReason,
           queuedDueAt: queued?.due_at ?? null,
           lastBlocker: queued?.last_error ?? null,
-        };
+        } satisfies CleanupEntryStatus;
       }),
       queue: queueRows.map(mapQueueRow),
       history: historyRows.map(mapHistoryRow),
@@ -738,17 +1007,24 @@ export function registerCleanup(
     hostId: string,
     runOptions: CleanupRunOptions = {},
   ): Promise<CleanupRunResult> {
+    if (runOptions.selector !== undefined && !runOptions.selector.trim()) {
+      throw new Error("Cleanup selector must be a non-empty string.");
+    }
     return withHostLock(hostId, async () => {
       const dryRun = runOptions.dryRun === true;
       const includeOrphans = runOptions.includeOrphans === true;
       const allUnused = runOptions.allUnused === true;
       const forceDue = runOptions.forceDue === true;
-      const selectedKinds = new Set<CleanupKind>(
+      const selectorFilter = runOptions.selector?.trim() ?? null;
+      // Preserve review-only scope for legacy unqualified cleanup calls unless
+      // explicit `kinds` or a targeted `selector` are supplied.
+      const effectiveKinds =
         runOptions.kinds && runOptions.kinds.length > 0
           ? runOptions.kinds
-          : ALL_CLEANUP_KINDS,
-      );
-      const selectorFilter = runOptions.selector?.trim() || null;
+          : selectorFilter
+            ? ALL_CLEANUP_KINDS
+            : DEFAULT_MANUAL_KINDS;
+      const selectedKinds = new Set<CleanupKind>(effectiveKinds);
       const needsReviews = selectedKinds.has("review");
       const needsInventory =
         selectedKinds.has("worktree") || selectedKinds.has("workspace");
@@ -765,14 +1041,13 @@ export function registerCleanup(
         errors: [],
       };
 
-      const [reviews, inv, protectedState] = await Promise.all([
+      const [reviews, inv] = await Promise.all([
         needsReviews
           ? host.call("reviews", null, { hostId })
           : Promise.resolve<ReviewWorktree[]>([]),
         needsInventory
           ? host.call("inventory", null, { hostId })
           : Promise.resolve<Inventory>({ workspaces: [], repositories: [] }),
-        collectProtectedPaths(hostId),
       ]);
       const reviewByPath = new Map(
         reviews.map((review) => [normalizePath(review.path), review]),
@@ -781,394 +1056,347 @@ export function registerCleanup(
       const entryByPath = new Map(
         allEntries.map((entry) => [normalizePath(entry.path), entry]),
       );
-      const handledPaths = new Set<string>();
       const currentTs = now();
 
-      // 1. Process queued post-archive checkouts.
-      const rawQueueRows = (
-        forceDue
-          ? db
-              .prepare(
-                `SELECT * FROM cleanup_queue WHERE host_id = ? ORDER BY due_at ASC`,
-              )
-              .all(hostId)
-          : db
-              .prepare(
-                `SELECT * FROM cleanup_queue WHERE host_id = ? AND due_at <= ? ORDER BY due_at ASC`,
-              )
-              .all(hostId, currentTs)
-      ) as QueueRow[];
-      const queueRows = rawQueueRows.filter(
+      // Track ALL queued paths so orphan sweeps never preempt an active archive
+      // grace window or blocked-retry backoff.
+      const allQueuedRows = db
+        .prepare(
+          `SELECT * FROM cleanup_queue WHERE host_id = ? ORDER BY due_at ASC`,
+        )
+        .all(hostId) as QueueRow[];
+      const allQueuedPaths = new Set(
+        allQueuedRows.map((row) => normalizePath(row.path)),
+      );
+      const queueRows = allQueuedRows.filter(
         (row) =>
+          (forceDue || row.due_at <= currentTs) &&
           selectedKinds.has(row.kind) &&
           (!selectorFilter || row.selector === selectorFilter),
       );
 
+      const allCandidatePaths = candidatePathsFor(
+        reviews,
+        allEntries,
+        queueRows.map((row) => row.path),
+      );
+      let protectedState = await collectProtectedPaths(
+        hostId,
+        allCandidatePaths,
+      );
       let mutated = false;
-      for (const row of queueRows) {
-        const path = normalizePath(row.path);
-        handledPaths.add(path);
+      let needsFreshProtection = false;
 
-        if (row.kind === "review") {
-          if (isReviewInUse(path, protectedState)) {
-            result.skippedInUse.push({
-              kind: "review",
-              selector: row.selector,
-              path,
-            });
-            if (!dryRun) {
-              cancelQueuedPath(hostId, path);
-              recordHistory({
-                hostId,
-                path,
-                kind: "review",
-                selector: row.selector,
-                outcome: "skipped-in-use",
-              });
-            }
-            continue;
-          }
+      async function ensureFreshProtection() {
+        if (dryRun || !needsFreshProtection) return;
+        protectedState = await collectProtectedPaths(hostId, allCandidatePaths);
+        needsFreshProtection = false;
+      }
 
-          const liveReview = reviewByPath.get(path);
-          if (!liveReview) {
-            result.alreadyRemoved.push({
-              kind: "review",
-              selector: row.selector,
-              path,
-            });
-            if (!dryRun) {
-              clearPathTracking(hostId, path);
-              recordHistory({
-                hostId,
-                path,
-                kind: "review",
-                selector: row.selector,
-                outcome: "already-removed",
-              });
-            }
-            continue;
-          }
-
-          try {
-            const outcome = await host.call(
-              "deleteReview",
-              { path: liveReview.path, ...(dryRun ? { dryRun: true } : {}) },
-              { hostId, timeoutMs: DELETE_REVIEW_TIMEOUT_MS },
-            );
-            if (outcome.status === "already-removed") {
-              result.alreadyRemoved.push({
-                kind: "review",
-                selector: liveReview.selector,
-                path,
-              });
-              if (!dryRun) {
-                clearPathTracking(hostId, path);
-                recordHistory({
-                  hostId,
-                  path,
-                  kind: "review",
-                  selector: liveReview.selector,
-                  outcome: "already-removed",
-                });
-              }
-            } else {
-              result.deleted.push({
-                kind: "review",
-                selector: liveReview.selector,
-                path,
-                source: row.source,
-              });
-              if (!dryRun) {
-                mutated = true;
-                clearPathTracking(hostId, path);
-                recordHistory({
-                  hostId,
-                  path,
-                  kind: "review",
-                  selector: liveReview.selector,
-                  outcome: "deleted",
-                  detail: row.source,
-                });
-              }
-            }
-          } catch (error) {
-            const message =
-              error instanceof Error ? error.message : String(error);
-            result.errors.push({
-              kind: "review",
-              selector: liveReview.selector,
-              path,
-              error: message,
-            });
-            if (!dryRun) {
-              recordTransientFailure(
-                hostId,
-                path,
-                "review",
-                liveReview.selector,
-                row.attempts,
-                message,
-                currentTs,
-              );
-            }
-          }
-          continue;
-        }
-
-        // Top-level worktree or workspace.
-        const liveEntry = entryByPath.get(path);
-        if (!liveEntry) {
-          result.alreadyRemoved.push({
-            kind: row.kind,
-            selector: row.selector,
-            path,
-          });
+      function applyOutcome(
+        target: { kind: CleanupKind; selector: string; path: string },
+        outcome: UnifiedDeleteOutcome,
+        context:
+          { mode: "queue"; row: QueueRow } | { mode: "sweep"; source: string },
+      ) {
+        if (outcome.status === "already-removed") {
+          result.alreadyRemoved.push(target);
           if (!dryRun) {
-            clearPathTracking(hostId, path);
-            recordHistory({
-              hostId,
-              path,
-              kind: row.kind,
-              selector: row.selector,
-              outcome: "already-removed",
-            });
+            clearPathTracking(hostId, target.path);
+            if (context.mode === "queue") {
+              recordHistory({ ...target, hostId, outcome: "already-removed" });
+            }
           }
-          continue;
+          return;
         }
-
-        const kind = entryCleanupKind(liveEntry);
-        if (isProtectedChangeName(liveEntry.changeName)) {
-          result.skippedProtected.push({
-            kind,
-            selector: liveEntry.selector,
-            path,
-            reason: "default-branch",
-          });
-          if (!dryRun) {
-            cancelQueuedPath(hostId, path);
+        if (outcome.status === "protected") {
+          result.skippedProtected.push({ ...target, reason: outcome.reason });
+          if (!dryRun && context.mode === "queue") {
+            cancelQueuedPath(hostId, target.path);
             recordHistory({
+              ...target,
               hostId,
-              path,
-              kind,
-              selector: liveEntry.selector,
               outcome: "skipped-protected",
-              detail: "default-branch",
+              detail: outcome.blockers.join("; ") || outcome.reason,
             });
           }
-          continue;
+          return;
+        }
+        if (outcome.status === "blocked") {
+          result.blocked.push({ ...target, blockers: outcome.blockers });
+          if (!dryRun && context.mode === "queue") {
+            const detail =
+              outcome.blockers.join("; ") ||
+              "Blocked by Workforest delete safety checks";
+            const retryWindowMs = settings.retryUnmergedDays * 86_400_000;
+            const evalTs = now();
+            if (
+              retryWindowMs <= 0 ||
+              evalTs - context.row.created_at >= retryWindowMs
+            ) {
+              cancelQueuedPath(hostId, target.path);
+              recordHistory({
+                ...target,
+                hostId,
+                outcome: retryWindowMs <= 0 ? "blocked" : "expired-blocked",
+                detail,
+              });
+            } else {
+              const nextBlocked = (context.row.blocked_attempts ?? 0) + 1;
+              const retryMinutes =
+                BLOCKED_RETRY_MINUTES[
+                  Math.min(nextBlocked - 1, BLOCKED_RETRY_MINUTES.length - 1)
+                ]!;
+              // Reset transient error attempts on a clean blocker response so
+              // normal blocked retries do not consume the transient error budget.
+              rescheduleQueueRow(hostId, target.path, {
+                attempts: 0,
+                blockedAttempts: nextBlocked,
+                error: detail,
+                dueAt: evalTs + retryMinutes * 60_000,
+                updatedAt: evalTs,
+              });
+            }
+          }
+          return;
         }
 
-        if (isEntryInUse(liveEntry, protectedState)) {
-          result.skippedInUse.push({
-            kind,
-            selector: liveEntry.selector,
-            path,
+        const source =
+          context.mode === "queue" ? context.row.source : context.source;
+        result.deleted.push({ ...target, source });
+        if (!dryRun) {
+          mutated = true;
+          clearPathTracking(hostId, target.path);
+          recordHistory({
+            ...target,
+            hostId,
+            outcome: "deleted",
+            detail: source,
           });
-          if (!dryRun) {
-            cancelQueuedPath(hostId, path);
+        }
+      }
+
+      function handleTransientError(
+        target: { kind: CleanupKind; selector: string; path: string },
+        error: unknown,
+        queueRow?: QueueRow,
+      ) {
+        const message = error instanceof Error ? error.message : String(error);
+        result.errors.push({ ...target, error: message });
+        if (!dryRun && queueRow) {
+          const evalTs = now();
+          const nextAttempts = queueRow.attempts + 1;
+          if (nextAttempts >= MAX_TRANSIENT_ATTEMPTS) {
+            cancelQueuedPath(hostId, target.path);
             recordHistory({
+              ...target,
               hostId,
-              path,
-              kind,
-              selector: liveEntry.selector,
-              outcome: "skipped-in-use",
+              outcome: "failed",
+              detail: message,
             });
-          }
-          continue;
-        }
-
-        try {
-          const outcome = await host.call(
-            "deleteEntry",
-            {
-              selector: liveEntry.selector,
-              path: liveEntry.path,
-              ...(dryRun ? { dryRun: true } : {}),
-            },
-            { hostId, timeoutMs: DELETE_ENTRY_TIMEOUT_MS },
-          );
-          if (outcome.status === "already-removed") {
-            result.alreadyRemoved.push({
-              kind,
-              selector: liveEntry.selector,
-              path,
-            });
-            if (!dryRun) {
-              clearPathTracking(hostId, path);
-              recordHistory({
-                hostId,
-                path,
-                kind,
-                selector: liveEntry.selector,
-                outcome: "already-removed",
-              });
-            }
-          } else if (outcome.status === "protected") {
-            result.skippedProtected.push({
-              kind,
-              selector: liveEntry.selector,
-              path,
-              reason: "default-branch",
-            });
-            if (!dryRun) {
-              cancelQueuedPath(hostId, path);
-              recordHistory({
-                hostId,
-                path,
-                kind,
-                selector: liveEntry.selector,
-                outcome: "skipped-protected",
-                detail: outcome.blockers.join("; ") || "default-branch",
-              });
-            }
-          } else if (outcome.status === "blocked") {
-            result.blocked.push({
-              kind,
-              selector: liveEntry.selector,
-              path,
-              blockers: outcome.blockers,
-            });
-            if (!dryRun) {
-              const detail =
-                outcome.blockers.join("; ") ||
-                "Blocked by Workforest delete safety checks";
-              const retryWindowMs = settings.retryUnmergedDays * 86_400_000;
-              if (
-                retryWindowMs <= 0 ||
-                currentTs - row.created_at >= retryWindowMs
-              ) {
-                cancelQueuedPath(hostId, path);
-                recordHistory({
-                  hostId,
-                  path,
-                  kind,
-                  selector: liveEntry.selector,
-                  outcome: retryWindowMs <= 0 ? "blocked" : "expired-blocked",
-                  detail,
-                });
-              } else {
-                const retryMinutes =
-                  BLOCKED_RETRY_MINUTES[
-                    Math.min(row.attempts, BLOCKED_RETRY_MINUTES.length - 1)
-                  ]!;
-                db.prepare(
-                  `UPDATE cleanup_queue
-                   SET attempts = ?, last_error = ?, due_at = ?, updated_at = ?
-                   WHERE host_id = ? AND path = ?`,
-                ).run(
-                  row.attempts + 1,
-                  detail,
-                  currentTs + retryMinutes * 60_000,
-                  currentTs,
-                  hostId,
-                  path,
-                );
-              }
-            }
           } else {
-            result.deleted.push({
-              kind,
-              selector: liveEntry.selector,
-              path,
-              source: row.source,
+            const backoffMinutes =
+              BACKOFF_MINUTES[
+                Math.min(nextAttempts - 1, BACKOFF_MINUTES.length - 1)
+              ]!;
+            rescheduleQueueRow(hostId, target.path, {
+              attempts: nextAttempts,
+              blockedAttempts: queueRow.blocked_attempts ?? 0,
+              error: message,
+              dueAt: evalTs + backoffMinutes * 60_000,
+              updatedAt: evalTs,
             });
-            if (!dryRun) {
-              mutated = true;
-              clearPathTracking(hostId, path);
-              recordHistory({
-                hostId,
-                path,
-                kind,
-                selector: liveEntry.selector,
-                outcome: "deleted",
-                detail: row.source,
-              });
-            }
-          }
-        } catch (error) {
-          const message =
-            error instanceof Error ? error.message : String(error);
-          result.errors.push({
-            kind,
-            selector: liveEntry.selector,
-            path,
-            error: message,
-          });
-          if (!dryRun) {
-            recordTransientFailure(
-              hostId,
-              path,
-              kind,
-              liveEntry.selector,
-              row.attempts,
-              message,
-              currentTs,
-            );
           }
         }
       }
 
-      // 2. Optional orphan sweep for unreferenced checkouts not already in the due queue.
+      // 1. Process queued post-archive checkouts.
+      for (const row of queueRows) {
+        const path = normalizePath(row.path);
+
+        const liveReview =
+          row.kind === "review" ? reviewByPath.get(path) : undefined;
+        const liveEntry =
+          row.kind !== "review" ? entryByPath.get(path) : undefined;
+        const target = {
+          kind: liveEntry ? entryCleanupKind(liveEntry) : row.kind,
+          selector: liveEntry?.selector ?? liveReview?.selector ?? row.selector,
+          path,
+        };
+
+        await ensureFreshProtection();
+
+        // Re-verify the queue row AFTER protection refresh so cancellations or
+        // reschedules arriving during earlier deletes or refresh are never missed.
+        let activeRow = row;
+        if (!dryRun) {
+          const freshRow = db
+            .prepare(
+              `SELECT * FROM cleanup_queue WHERE host_id = ? AND path = ?`,
+            )
+            .get(hostId, path) as QueueRow | undefined;
+          if (
+            !freshRow ||
+            freshRow.updated_at !== row.updated_at ||
+            (!forceDue && freshRow.due_at > now())
+          ) {
+            continue;
+          }
+          activeRow = freshRow;
+        }
+
+        // Enforce retry window BEFORE issuing another delete on a previously blocked item.
+        if (target.kind !== "review" && (activeRow.blocked_attempts ?? 0) > 0) {
+          const retryWindowMs = settings.retryUnmergedDays * 86_400_000;
+          if (now() - activeRow.created_at >= retryWindowMs) {
+            const detail =
+              activeRow.last_error ??
+              "Retry window expired while checkout was blocked";
+            result.blocked.push({ ...target, blockers: [detail] });
+            if (!dryRun) {
+              cancelQueuedPath(hostId, path);
+              recordHistory({
+                ...target,
+                hostId,
+                outcome: "expired-blocked",
+                detail,
+              });
+            }
+            continue;
+          }
+        }
+
+        // If the item was omitted from discovery, probe the host NON-DESTRUCTIVELY
+        // so we only clear tracking on confirmed ENOENT and never delete an entry
+        // without evaluating its full protection state (including sibling `_tasks`).
+        const missingFromDiscovery =
+          target.kind === "review" ? !liveReview : !liveEntry;
+        if (missingFromDiscovery) {
+          if (isReviewInUse(path, protectedState)) {
+            result.skippedInUse.push(target);
+            if (!dryRun) {
+              cancelQueuedPath(hostId, path);
+              recordHistory({ ...target, hostId, outcome: "skipped-in-use" });
+            }
+            continue;
+          }
+          try {
+            if (!dryRun) needsFreshProtection = true;
+            const probe = await executeHostDelete(hostId, target, true);
+            if (probe.status === "already-removed") {
+              applyOutcome(target, probe, { mode: "queue", row: activeRow });
+            } else {
+              handleTransientError(
+                target,
+                new Error(
+                  "Checkout was omitted from inventory; deferring deletion until the next pass.",
+                ),
+                activeRow,
+              );
+            }
+          } catch (error) {
+            handleTransientError(target, error, activeRow);
+          }
+          continue;
+        }
+
+        if (target.kind === "review") {
+          if (isReviewInUse(path, protectedState)) {
+            result.skippedInUse.push(target);
+            if (!dryRun) {
+              cancelQueuedPath(hostId, path);
+              recordHistory({ ...target, hostId, outcome: "skipped-in-use" });
+            }
+            continue;
+          }
+        } else if (liveEntry) {
+          const assessment = assessEntry(liveEntry, protectedState);
+          if (assessment.hardProtectedReason) {
+            applyOutcome(
+              target,
+              {
+                status: "protected",
+                reason: assessment.hardProtectedReason,
+                blockers: [],
+              },
+              { mode: "queue", row: activeRow },
+            );
+            continue;
+          }
+          if (assessment.inUse) {
+            result.skippedInUse.push(target);
+            if (!dryRun) {
+              cancelQueuedPath(hostId, path);
+              recordHistory({ ...target, hostId, outcome: "skipped-in-use" });
+            }
+            continue;
+          }
+        }
+
+        try {
+          if (!dryRun) needsFreshProtection = true;
+          const outcome = await executeHostDelete(
+            hostId,
+            {
+              kind: target.kind,
+              selector: target.selector,
+              path: liveEntry?.path ?? liveReview?.path ?? path,
+            },
+            dryRun,
+          );
+          applyOutcome(target, outcome, { mode: "queue", row: activeRow });
+        } catch (error) {
+          handleTransientError(target, error, activeRow);
+        }
+      }
+
+      function isCurrentlyQueued(path: string): boolean {
+        return (
+          db
+            .prepare(
+              `SELECT 1 FROM cleanup_queue WHERE host_id = ? AND path = ?`,
+            )
+            .get(hostId, path) !== undefined
+        );
+      }
+
+      // 2. Optional orphan sweep for unreferenced checkouts not already queued.
       if (includeOrphans || allUnused) {
+        const sweepSource = allUnused ? "manual-sweep" : "orphan-sweep";
+
         if (needsReviews) {
           const minAgeMs = settings.reviewOrphanMinAgeDays * 86_400_000;
           for (const review of reviews) {
             if (selectorFilter && review.selector !== selectorFilter) continue;
             const path = normalizePath(review.path);
-            if (handledPaths.has(path)) continue;
-            if (isReviewInUse(path, protectedState)) {
-              result.skippedInUse.push({
-                kind: "review",
-                selector: review.selector,
-                path,
-              });
-              continue;
-            }
+            if (allQueuedPaths.has(path)) continue;
             if (!allUnused && currentTs - review.createdAtMs < minAgeMs) {
               continue;
             }
+            await ensureFreshProtection();
+            if (isCurrentlyQueued(path)) continue;
+            const target = {
+              kind: "review" as const,
+              selector: review.selector,
+              path,
+            };
+            if (isReviewInUse(path, protectedState)) {
+              result.skippedInUse.push(target);
+              continue;
+            }
             try {
-              const outcome = await host.call(
-                "deleteReview",
-                { path: review.path, ...(dryRun ? { dryRun: true } : {}) },
-                { hostId, timeoutMs: DELETE_REVIEW_TIMEOUT_MS },
+              if (!dryRun) needsFreshProtection = true;
+              const outcome = await executeHostDelete(
+                hostId,
+                { ...target, path: review.path },
+                dryRun,
               );
-              if (outcome.status === "already-removed") {
-                result.alreadyRemoved.push({
-                  kind: "review",
-                  selector: review.selector,
-                  path,
-                });
-              } else {
-                const source = allUnused ? "manual-sweep" : "orphan-sweep";
-                result.deleted.push({
-                  kind: "review",
-                  selector: review.selector,
-                  path,
-                  source,
-                });
-                if (!dryRun) {
-                  mutated = true;
-                  clearPathTracking(hostId, path);
-                  recordHistory({
-                    hostId,
-                    path,
-                    kind: "review",
-                    selector: review.selector,
-                    outcome: "deleted",
-                    detail: source,
-                  });
-                }
-              }
-            } catch (error) {
-              const message =
-                error instanceof Error ? error.message : String(error);
-              result.errors.push({
-                kind: "review",
-                selector: review.selector,
-                path,
-                error: message,
+              applyOutcome(target, outcome, {
+                mode: "sweep",
+                source: sweepSource,
               });
+            } catch (error) {
+              handleTransientError(target, error);
             }
           }
         }
@@ -1180,32 +1408,21 @@ export function registerCleanup(
             if (!selectedKinds.has(kind)) continue;
             if (selectorFilter && entry.selector !== selectorFilter) continue;
             const path = normalizePath(entry.path);
-            if (handledPaths.has(path)) continue;
+            if (allQueuedPaths.has(path)) continue;
 
-            if (isProtectedChangeName(entry.changeName)) {
+            await ensureFreshProtection();
+            if (isCurrentlyQueued(path)) continue;
+            const target = { kind, selector: entry.selector, path };
+            const assessment = assessEntry(entry, protectedState);
+            if (assessment.hardProtectedReason) {
               result.skippedProtected.push({
-                kind,
-                selector: entry.selector,
-                path,
-                reason: "default-branch",
+                ...target,
+                reason: assessment.hardProtectedReason,
               });
               continue;
             }
-            if (entry.state !== "ready") {
-              result.skippedProtected.push({
-                kind,
-                selector: entry.selector,
-                path,
-                reason: "stale",
-              });
-              continue;
-            }
-            if (isEntryInUse(entry, protectedState)) {
-              result.skippedInUse.push({
-                kind,
-                selector: entry.selector,
-                path,
-              });
+            if (assessment.inUse) {
+              result.skippedInUse.push(target);
               continue;
             }
             if (!allUnused && currentTs - entry.modifiedAtMs < minAgeMs) {
@@ -1213,65 +1430,18 @@ export function registerCleanup(
             }
 
             try {
-              const outcome = await host.call(
-                "deleteEntry",
-                {
-                  selector: entry.selector,
-                  path: entry.path,
-                  ...(dryRun ? { dryRun: true } : {}),
-                },
-                { hostId, timeoutMs: DELETE_ENTRY_TIMEOUT_MS },
+              if (!dryRun) needsFreshProtection = true;
+              const outcome = await executeHostDelete(
+                hostId,
+                { ...target, path: entry.path },
+                dryRun,
               );
-              if (outcome.status === "already-removed") {
-                result.alreadyRemoved.push({
-                  kind,
-                  selector: entry.selector,
-                  path,
-                });
-              } else if (outcome.status === "protected") {
-                result.skippedProtected.push({
-                  kind,
-                  selector: entry.selector,
-                  path,
-                  reason: "default-branch",
-                });
-              } else if (outcome.status === "blocked") {
-                result.blocked.push({
-                  kind,
-                  selector: entry.selector,
-                  path,
-                  blockers: outcome.blockers,
-                });
-              } else {
-                const source = allUnused ? "manual-sweep" : "orphan-sweep";
-                result.deleted.push({
-                  kind,
-                  selector: entry.selector,
-                  path,
-                  source,
-                });
-                if (!dryRun) {
-                  mutated = true;
-                  clearPathTracking(hostId, path);
-                  recordHistory({
-                    hostId,
-                    path,
-                    kind,
-                    selector: entry.selector,
-                    outcome: "deleted",
-                    detail: source,
-                  });
-                }
-              }
-            } catch (error) {
-              const message =
-                error instanceof Error ? error.message : String(error);
-              result.errors.push({
-                kind,
-                selector: entry.selector,
-                path,
-                error: message,
+              applyOutcome(target, outcome, {
+                mode: "sweep",
+                source: sweepSource,
               });
+            } catch (error) {
+              handleTransientError(target, error);
             }
           }
         }
@@ -1283,46 +1453,6 @@ export function registerCleanup(
       }
       return result;
     });
-  }
-
-  function recordTransientFailure(
-    hostId: string,
-    path: string,
-    kind: CleanupKind,
-    selector: string,
-    previousAttempts: number,
-    message: string,
-    currentTs: number,
-  ) {
-    const nextAttempts = previousAttempts + 1;
-    if (nextAttempts >= MAX_ATTEMPTS) {
-      cancelQueuedPath(hostId, path);
-      recordHistory({
-        hostId,
-        path,
-        kind,
-        selector,
-        outcome: "failed",
-        detail: message,
-      });
-    } else {
-      const backoffMinutes =
-        BACKOFF_MINUTES[
-          Math.min(nextAttempts - 1, BACKOFF_MINUTES.length - 1)
-        ]!;
-      db.prepare(
-        `UPDATE cleanup_queue
-         SET attempts = ?, last_error = ?, due_at = ?, updated_at = ?
-         WHERE host_id = ? AND path = ?`,
-      ).run(
-        nextAttempts,
-        message,
-        currentTs + backoffMinutes * 60_000,
-        currentTs,
-        hostId,
-        path,
-      );
-    }
   }
 
   async function sweepDueQueues(): Promise<void> {

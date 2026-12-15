@@ -1,4 +1,11 @@
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  mkdir,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -10,6 +17,7 @@ const commands = vi.hoisted(() => ({
   inventory: vi.fn(),
   detail: vi.fn(),
   preview: vi.fn(),
+  delete: vi.fn(),
 }));
 vi.mock("../workforest.js", async (importOriginal) => {
   const original = await importOriginal<typeof import("../workforest.js")>();
@@ -21,6 +29,8 @@ vi.mock("../workforest.js", async (importOriginal) => {
         commands.detail(sel, opts),
       preview: (sel: string, opts?: { timeoutMs?: number }) =>
         commands.preview(sel, opts),
+      delete: (sel: string, opts?: { timeoutMs?: number }) =>
+        commands.delete(sel, opts),
       templates: async () => [
         { id: "example+variant", repositories: ["o/r"], config: {} },
       ],
@@ -39,6 +49,7 @@ afterEach(async () => {
   commands.inventory.mockReset();
   commands.detail.mockReset();
   commands.preview.mockReset();
+  commands.delete.mockReset();
   vi.resetModules();
 });
 async function setup() {
@@ -53,6 +64,11 @@ async function setup() {
     blocked: false,
     blockers: [],
     notes: [],
+  }));
+  commands.delete.mockImplementation(async (sel: string) => ({
+    action: "deleted",
+    selector: sel,
+    path: detail.path,
   }));
   const { default: entry } = await import("../host.js");
   const harness = experimental_createHostEntryHarness(entry);
@@ -349,19 +365,31 @@ describe("host operation lifecycle", () => {
     });
   });
 
-  it("safely deletes top-level worktrees and workspaces with non-forced wf delete while protecting canonical checkouts", async () => {
+  async function setupEntryFixture() {
     const root = await mkdtemp(join(tmpdir(), "wf-host-entries-"));
     tempDirs.push(root);
     const reposRoot = join(root, "repos");
     const workspacesRoot = join(root, "workspaces");
     const mainPath = join(reposRoot, "api", "main");
-    const canaryPath = join(reposRoot, "next", "canary");
+    const canaryNamePath = join(reposRoot, "next", "canary");
+    const canaryBranchPath = join(reposRoot, "next", "alt-checkout");
     const featurePath = join(reposRoot, "api", "fix-bug");
+    const staleWsPath = join(workspacesRoot, "stack", "stale-ws");
     const wsPath = join(workspacesRoot, "stack", "combo");
-    await mkdir(mainPath, { recursive: true });
-    await mkdir(canaryPath, { recursive: true });
-    await mkdir(featurePath, { recursive: true });
-    await mkdir(wsPath, { recursive: true });
+    const wsTaskPath = join(wsPath, "_tasks", "subtask");
+    const untrackedPath = join(reposRoot, "api", "untracked-dir");
+    await Promise.all(
+      [
+        mainPath,
+        canaryNamePath,
+        canaryBranchPath,
+        featurePath,
+        staleWsPath,
+        wsPath,
+        wsTaskPath,
+        untrackedPath,
+      ].map((dir) => mkdir(dir, { recursive: true })),
+    );
 
     const host = await setup();
     commands.inventory.mockResolvedValue({
@@ -381,7 +409,17 @@ describe("host operation lifecycle", () => {
           type: "worktree",
           groupName: "next",
           changeName: "canary",
-          path: canaryPath,
+          path: canaryNamePath,
+          state: "ready",
+          repository: "next",
+          modifiedAtMs: 1000,
+        },
+        {
+          selector: "next/alt-checkout",
+          type: "worktree",
+          groupName: "next",
+          changeName: "alt-checkout",
+          path: canaryBranchPath,
           state: "ready",
           repository: "next",
           modifiedAtMs: 1000,
@@ -408,157 +446,343 @@ describe("host operation lifecycle", () => {
           repos: ["api", "front"],
           modifiedAtMs: 1000,
         },
-      ],
-    });
-    commands.detail.mockImplementation(async (sel: string) => ({
-      selector: sel,
-      path:
-        sel === "next/canary"
-          ? canaryPath
-          : sel === "stack/combo"
-            ? wsPath
-            : featurePath,
-      repositories: [
         {
-          name: sel.split("/")[0]!,
-          path: sel === "next/canary" ? canaryPath : featurePath,
-          branch: sel === "next/canary" ? "canary" : "feat/fix-bug",
-          defaultBranch: sel === "next/canary" ? "canary" : "main",
-          state: "clean",
-          dirty: { total: 0 },
-          ahead: 0,
-          behind: 0,
-          integrated: true,
-          setup: null,
+          selector: "stack/stale-ws",
+          type: "template-workspace",
+          groupName: "stack",
+          changeName: "stale-ws",
+          path: staleWsPath,
+          state: "stale",
+          repos: [],
+          modifiedAtMs: 1000,
         },
       ],
-      tasks: [],
-    }));
-    commands.run.mockImplementation(async (args: string[]) => {
-      if (args[0] === "config") {
-        return JSON.stringify({
-          ok: true,
-          data: {
-            resolvedDirectories: {
-              repos: reposRoot,
-              workspaces: workspacesRoot,
-            },
-          },
-        });
-      }
-      if (args[0] === "delete") {
-        expect(args).not.toContain("--force");
-        const sel = args[1]!;
-        const targetPath = sel === "stack/combo" ? wsPath : featurePath;
-        return JSON.stringify({
-          ok: true,
-          data: {
-            action: "deleted",
-            selector: sel,
-            type: sel === "stack/combo" ? "template-workspace" : "worktree",
-            path: targetPath,
-          },
-        });
-      }
-      throw new Error(`Unexpected command: ${args.join(" ")}`);
     });
+    commands.detail.mockImplementation(async (sel: string) => {
+      if (sel === "next/canary") {
+        return {
+          selector: sel,
+          path: canaryNamePath,
+          repositories: [
+            {
+              name: "next",
+              path: canaryNamePath,
+              branch: "feat/not-canary",
+              defaultBranch: "canary",
+              state: "clean",
+              dirty: { total: 0 },
+              ahead: 0,
+              behind: 0,
+              integrated: true,
+              setup: null,
+            },
+          ],
+          tasks: [],
+        };
+      }
+      if (sel === "next/alt-checkout") {
+        return {
+          selector: sel,
+          path: canaryBranchPath,
+          repositories: [
+            {
+              name: "next",
+              path: canaryBranchPath,
+              branch: "canary",
+              defaultBranch: "canary",
+              state: "clean",
+              dirty: { total: 0 },
+              ahead: 0,
+              behind: 0,
+              integrated: true,
+              setup: null,
+            },
+          ],
+          tasks: [],
+        };
+      }
+      if (sel === "stack/combo") {
+        return {
+          selector: sel,
+          path: wsPath,
+          repositories: [
+            {
+              name: "api",
+              path: join(wsPath, "api"),
+              branch: "feat/combo",
+              defaultBranch: "main",
+              state: "clean",
+              dirty: { total: 0 },
+              ahead: 0,
+              behind: 0,
+              integrated: true,
+              setup: null,
+            },
+          ],
+          tasks: [
+            {
+              selector: "api/subtask",
+              parentRepo: "api",
+              slug: "subtask",
+              branch: "subtask",
+              path: wsTaskPath,
+              state: "ready",
+              merged: true,
+            },
+          ],
+        };
+      }
+      return {
+        selector: sel,
+        path: featurePath,
+        repositories: [
+          {
+            name: "api",
+            path: featurePath,
+            branch: "feat/fix-bug",
+            defaultBranch: "main",
+            state: "clean",
+            dirty: { total: 0 },
+            ahead: 0,
+            behind: 0,
+            integrated: true,
+            setup: null,
+          },
+        ],
+        tasks: [],
+      };
+    });
+    commands.run.mockImplementation(
+      async (args: string[], opts?: { executable?: string }) => {
+        if (opts?.executable === "git" && args[0] === "status") return "";
+        if (args[0] === "config") {
+          return JSON.stringify({
+            ok: true,
+            data: {
+              resolvedDirectories: {
+                repos: reposRoot,
+                workspaces: workspacesRoot,
+              },
+            },
+          });
+        }
+        throw new Error(`Unexpected command: ${args.join(" ")}`);
+      },
+    );
+    return {
+      host,
+      root,
+      reposRoot,
+      workspacesRoot,
+      mainPath,
+      canaryNamePath,
+      canaryBranchPath,
+      featurePath,
+      staleWsPath,
+      wsPath,
+      wsTaskPath,
+      untrackedPath,
+    };
+  }
 
-    // 1. Canonical `main` checkout is rejected statically without invoking detail/preview/delete.
+  it("protects canonical main, default-branch change names, checked-out default branches, and stale entries", async () => {
+    const f = await setupEntryFixture();
+
     expect(
-      await host.experimental_call("deleteEntry", {
+      await f.host.experimental_call("deleteEntry", {
         selector: "api/main",
-        path: mainPath,
+        path: f.mainPath,
       }),
-    ).toMatchObject({ status: "protected", selector: "api/main" });
+    ).toMatchObject({
+      status: "protected",
+      protectedReason: "default-branch",
+      selector: "api/main",
+    });
     expect(commands.detail).not.toHaveBeenCalled();
 
-    // 2. Non-`main` default branch (`canary`) is rejected via detail without invoking preview/delete.
     expect(
-      await host.experimental_call("deleteEntry", {
-        selector: "next/canary",
-        path: canaryPath,
+      await f.host.experimental_call("deleteEntry", {
+        selector: "stack/stale-ws",
+        path: f.staleWsPath,
       }),
-    ).toMatchObject({ status: "protected", selector: "next/canary" });
-    expect(commands.preview).not.toHaveBeenCalled();
+    ).toMatchObject({
+      status: "protected",
+      protectedReason: "stale",
+      selector: "stack/stale-ws",
+    });
+    expect(commands.detail).not.toHaveBeenCalled();
 
-    // 3. Blocked preview returns `blocked` with blockers and never calls `wf delete`.
+    // Dynamic check 1: changeName matches defaultBranch even when checked-out branch differs.
+    expect(
+      await f.host.experimental_call("deleteEntry", {
+        selector: "next/canary",
+        path: f.canaryNamePath,
+      }),
+    ).toMatchObject({
+      status: "protected",
+      protectedReason: "default-branch",
+      selector: "next/canary",
+    });
+
+    // Dynamic check 2: checked-out branch matches defaultBranch even when changeName differs.
+    expect(
+      await f.host.experimental_call("deleteEntry", {
+        selector: "next/alt-checkout",
+        path: f.canaryBranchPath,
+      }),
+    ).toMatchObject({
+      status: "protected",
+      protectedReason: "default-branch",
+      selector: "next/alt-checkout",
+    });
+    expect(commands.preview).not.toHaveBeenCalled();
+    expect(commands.delete).not.toHaveBeenCalled();
+  });
+
+  it("blocks deletion when a merged nested task is dirty or git status fails", async () => {
+    const f = await setupEntryFixture();
+
+    commands.run.mockImplementation(
+      async (args: string[], opts?: { executable?: string; cwd?: string }) => {
+        if (opts?.executable === "git" && args[0] === "status") {
+          return opts.cwd === f.wsTaskPath ? "?? scratch.txt\n" : "";
+        }
+        if (args[0] === "config") {
+          return JSON.stringify({
+            ok: true,
+            data: {
+              resolvedDirectories: {
+                repos: f.reposRoot,
+                workspaces: f.workspacesRoot,
+              },
+            },
+          });
+        }
+        throw new Error(`Unexpected command: ${args.join(" ")}`);
+      },
+    );
+
+    expect(
+      await f.host.experimental_call("deleteEntry", {
+        selector: "stack/combo",
+        path: f.wsPath,
+      }),
+    ).toMatchObject({
+      status: "blocked",
+      selector: "stack/combo",
+      blockers: [expect.stringContaining("task api/subtask")],
+    });
+    expect(commands.preview).not.toHaveBeenCalled();
+    expect(commands.delete).not.toHaveBeenCalled();
+
+    // Failed git status check must fail closed as blocked.
+    commands.run.mockImplementation(
+      async (args: string[], opts?: { executable?: string }) => {
+        if (opts?.executable === "git" && args[0] === "status") {
+          throw new Error("fatal: index file corrupt");
+        }
+        if (args[0] === "config") {
+          return JSON.stringify({
+            ok: true,
+            data: {
+              resolvedDirectories: {
+                repos: f.reposRoot,
+                workspaces: f.workspacesRoot,
+              },
+            },
+          });
+        }
+        throw new Error(`Unexpected command: ${args.join(" ")}`);
+      },
+    );
+    expect(
+      await f.host.experimental_call("deleteEntry", {
+        selector: "api/fix-bug",
+        path: f.featurePath,
+      }),
+    ).toMatchObject({
+      status: "blocked",
+      selector: "api/fix-bug",
+      blockers: [expect.stringContaining("cleanliness check failed")],
+    });
+    expect(commands.delete).not.toHaveBeenCalled();
+  });
+
+  it("handles blocked preview, dry-run, non-forced delete, and delete-time race blockers", async () => {
+    const f = await setupEntryFixture();
+
     commands.preview.mockResolvedValueOnce({
       selector: "api/fix-bug",
-      path: featurePath,
+      path: f.featurePath,
       blocked: true,
       blockers: [{ message: "api: feat/fix-bug is not proven integrated." }],
       notes: [],
     });
     expect(
-      await host.experimental_call("deleteEntry", {
+      await f.host.experimental_call("deleteEntry", {
         selector: "api/fix-bug",
-        path: featurePath,
+        path: f.featurePath,
       }),
     ).toEqual({
       status: "blocked",
       selector: "api/fix-bug",
-      path: featurePath,
+      path: f.featurePath,
       blockers: ["api: feat/fix-bug is not proven integrated."],
     });
-    expect(
-      commands.run.mock.calls.filter((call) => call[0][0] === "delete"),
-    ).toHaveLength(0);
+    expect(commands.delete).not.toHaveBeenCalled();
 
-    // 4. Dry-run on clean integrated entry returns `dry-run` without calling real `wf delete`.
     commands.preview.mockResolvedValueOnce({
       selector: "api/fix-bug",
-      path: featurePath,
+      path: f.featurePath,
       blocked: false,
       blockers: [],
       notes: [],
     });
     expect(
-      await host.experimental_call("deleteEntry", {
+      await f.host.experimental_call("deleteEntry", {
         selector: "api/fix-bug",
-        path: featurePath,
+        path: f.featurePath,
         dryRun: true,
       }),
     ).toEqual({
       status: "dry-run",
       selector: "api/fix-bug",
-      path: featurePath,
+      path: f.featurePath,
       blockers: [],
     });
+    expect(commands.delete).not.toHaveBeenCalled();
 
-    // 5. Real delete runs non-forced `wf delete <selector> --json`.
     commands.preview.mockResolvedValueOnce({
       selector: "stack/combo",
-      path: wsPath,
+      path: f.wsPath,
       blocked: false,
       blockers: [],
       notes: [],
     });
     expect(
-      await host.experimental_call("deleteEntry", {
+      await f.host.experimental_call("deleteEntry", {
         selector: "stack/combo",
-        path: wsPath,
+        path: f.wsPath,
       }),
     ).toEqual({
       status: "deleted",
       selector: "stack/combo",
-      path: wsPath,
+      path: f.wsPath,
       blockers: [],
     });
-    expect(commands.run).toHaveBeenLastCalledWith(
-      ["delete", "stack/combo", "--json"],
-      expect.objectContaining({ timeoutMs: 5 * 60 * 1000 }),
-    );
+    expect(commands.delete).toHaveBeenCalledWith("stack/combo", {
+      timeoutMs: 5 * 60 * 1000,
+    });
 
-    // 6. Race where `wf delete` rejects with JSON blocker error envelope returns `blocked`.
     commands.preview.mockResolvedValueOnce({
       selector: "api/fix-bug",
-      path: featurePath,
+      path: f.featurePath,
       blocked: false,
       blockers: [],
       notes: [],
     });
-    commands.run.mockImplementationOnce(async () => {
-      throw new Error(
+    commands.delete.mockRejectedValueOnce(
+      new Error(
         JSON.stringify({
           ok: false,
           error: {
@@ -567,39 +791,105 @@ describe("host operation lifecycle", () => {
               "Cannot delete api/fix-bug.\nBlockers:\n  - api: worktree has uncommitted changes.",
           },
         }),
-      );
-    });
+      ),
+    );
     expect(
-      await host.experimental_call("deleteEntry", {
+      await f.host.experimental_call("deleteEntry", {
         selector: "api/fix-bug",
-        path: featurePath,
+        path: f.featurePath,
       }),
     ).toMatchObject({
       status: "blocked",
       selector: "api/fix-bug",
       blockers: [expect.stringContaining("uncommitted changes")],
     });
+  });
 
-    // 7. Missing directory absent from inventory returns `already-removed`.
-    const missingPath = join(reposRoot, "api", "gone-branch");
+  it("distinguishes missing managed entries from existing untracked dirs, outside paths, path mismatches, and lock contention", async () => {
+    const f = await setupEntryFixture();
+
+    const missingManaged = join(f.reposRoot, "api", "gone-branch");
     expect(
-      await host.experimental_call("deleteEntry", {
+      await f.host.experimental_call("deleteEntry", {
         selector: "api/gone-branch",
-        path: missingPath,
+        path: missingManaged,
       }),
     ).toEqual({
       status: "already-removed",
       selector: "api/gone-branch",
-      path: missingPath,
+      path: missingManaged,
       blockers: [],
     });
 
-    // 8. Path mismatch for an active selector is rejected.
+    // Existing directory inside managed root not in inventory must reject, not report already-removed.
     await expect(
-      host.experimental_call("deleteEntry", {
+      f.host.experimental_call("deleteEntry", {
+        selector: "api/untracked-dir",
+        path: f.untrackedPath,
+      }),
+    ).rejects.toThrow(/not an active/);
+
+    // Missing path outside managed roots must reject.
+    await expect(
+      f.host.experimental_call("deleteEntry", {
+        selector: "api/outside",
+        path: "/tmp/wf-definitely-outside-missing-dir",
+      }),
+    ).rejects.toThrow(/not an active/);
+
+    // Path mismatch for active selector must reject.
+    await expect(
+      f.host.experimental_call("deleteEntry", {
         selector: "api/fix-bug",
-        path: join(reposRoot, "api", "wrong-path"),
+        path: join(f.reposRoot, "api", "wrong-path"),
       }),
     ).rejects.toThrow(/no longer matches/);
+
+    // Host mutation lock prevents concurrent `start` while `deleteEntry` is running.
+    let finishDelete!: () => void;
+    commands.delete.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishDelete = () =>
+            resolve({
+              action: "deleted",
+              selector: "api/fix-bug",
+              path: f.featurePath,
+            });
+        }),
+    );
+    const deleting = f.host.experimental_call("deleteEntry", {
+      selector: "api/fix-bug",
+      path: f.featurePath,
+    });
+    await vi.waitFor(() => expect(finishDelete).toBeTypeOf("function"));
+    await expect(
+      f.host.experimental_call("start", {
+        kind: "create",
+        name: "other",
+        sources: ["o/r"],
+      }),
+    ).rejects.toThrow("Another");
+    finishDelete();
+    await deleting;
+  });
+
+  it("canonicalizes symlinked paths and preserves missing paths", async () => {
+    const root = await mkdtemp(join(tmpdir(), "wf-host-canon-"));
+    tempDirs.push(root);
+    const target = join(root, "real-dir");
+    const link = join(root, "alias-dir");
+    const missing = join(root, "does-not-exist");
+    await mkdir(target, { recursive: true });
+    await symlink(target, link);
+
+    const host = await setup();
+    const resolved = await host.experimental_call("canonicalizePaths", {
+      paths: [link, target, missing],
+    });
+    const realTarget = await realpath(target);
+    expect(resolved[link]).toBe(realTarget);
+    expect(resolved[target]).toBe(realTarget);
+    expect(resolved[missing]).toBe(missing);
   });
 });

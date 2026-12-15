@@ -1,7 +1,12 @@
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
   buildOperation,
+  createWorkforest,
+  isProtectedChangeName,
   isWithin,
   parseEnvelope,
   resolveCheckout,
@@ -42,6 +47,51 @@ describe("Workforest boundary", () => {
     "repo/name/child",
   ])("rejects invalid selector %s", (value) => {
     expect(selector.safeParse(value).success).toBe(false);
+  });
+  it("accepts valid Workforest selectors containing # and protects default branch names case-insensitively", () => {
+    expect(selector.safeParse("api/fix#123").success).toBe(true);
+    expect(isProtectedChangeName("main")).toBe(true);
+    expect(isProtectedChangeName("MASTER")).toBe(true);
+    expect(isProtectedChangeName("fix#123")).toBe(false);
+  });
+  it("passes --dry-run to preview and never passes --force to delete", async () => {
+    const binDir = await mkdtemp(join(tmpdir(), "wf-argv-test-"));
+    const logPath = join(binDir, "argv.log");
+    const wfPath = join(binDir, "wf");
+    await writeFile(
+      wfPath,
+      `#!${process.execPath}\n` +
+        `const fs = require("node:fs");\n` +
+        `const args = process.argv.slice(2);\n` +
+        `fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n");\n` +
+        `if (args.includes("--dry-run")) {\n` +
+        `  process.stdout.write(JSON.stringify({ ok: true, data: { selector: args[1], path: "/work/app/fix", blocked: false, blockers: [], notes: [] } }));\n` +
+        `} else {\n` +
+        `  process.stdout.write("Run: cd /work/app\\n" + JSON.stringify({ ok: true, data: { action: "deleted", selector: args[1], path: "/work/app/fix" } }));\n` +
+        `}\n`,
+    );
+    await chmod(wfPath, 0o755);
+    const prevPath = process.env.PATH ?? "";
+    process.env.PATH = `${binDir}:${prevPath}`;
+    try {
+      const wf = createWorkforest(new AbortController().signal);
+      const preview = await wf.preview("app/fix");
+      expect(preview.blocked).toBe(false);
+      const deleted = await wf.delete("app/fix");
+      expect(deleted.action).toBe("deleted");
+      const { readFile } = await import("node:fs/promises");
+      const calls = (await readFile(logPath, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as string[]);
+      expect(calls).toEqual([
+        ["delete", "app/fix", "--dry-run", "--json"],
+        ["delete", "app/fix", "--json"],
+      ]);
+    } finally {
+      process.env.PATH = prevPath;
+      await rm(binDir, { recursive: true, force: true });
+    }
   });
   it("creates argv without a shell and preserves configured branch policy", () => {
     expect(
