@@ -147,12 +147,74 @@ describe("ai-gateway settings UI", () => {
     }
   });
 
-  it("shows ordered API key discovery sources, failure details, and re-check action", async () => {
+  it("collapses API key source by default when ready and expands on click", async () => {
     const app = await loadPluginApp(() => import("./app.tsx"));
     const credentialsSection = app.settingsSections.find(
       (s) => s.id === "credentials",
     )!;
-    expect(credentialsSection.title).toBe("API key discovery");
+    expect(credentialsSection.title).toBeUndefined();
+
+    const inspectSpy = vi.fn(() => ({
+      ready: true,
+      activeSourceId: "host-pi-auth",
+      checks: [
+        {
+          id: "plugin-override",
+          label: "API key override",
+          location: "Plugin settings",
+          state: "missing",
+          found: false,
+          active: false,
+          summary: "Not set",
+          detail: null,
+        },
+        {
+          id: "host-pi-auth",
+          label: "Pi auth file",
+          location: "~/.pi/agent/auth.json",
+          state: "found",
+          found: true,
+          active: true,
+          summary: "Found",
+          detail: null,
+        },
+      ],
+    }));
+
+    const slot = renderSlot(
+      credentialsSection,
+      {},
+      {
+        pluginId: "ai-gateway",
+        rpc: {
+          inspectCredentials: inspectSpy,
+        },
+      },
+    );
+
+    try {
+      const toggle = await slot.findByRole("button", { name: "Pi auth file" });
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      expect(slot.queryByText("~/.pi/agent/auth.json")).toBeNull();
+      expect(slot.queryByRole("button", { name: "Re-check sources" })).toBeNull();
+
+      fireEvent.click(toggle);
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+      expect(slot.getByText("~/.pi/agent/auth.json")).toBeTruthy();
+      expect(slot.getByText("In use")).toBeTruthy();
+      expect(
+        slot.getByRole("button", { name: "Re-check sources" }),
+      ).toBeTruthy();
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it("auto-expands API key source when no key is found and supports re-check", async () => {
+    const app = await loadPluginApp(() => import("./app.tsx"));
+    const credentialsSection = app.settingsSections.find(
+      (s) => s.id === "credentials",
+    )!;
 
     let callCount = 0;
     const inspectSpy = vi.fn(() => {
@@ -227,11 +289,14 @@ describe("ai-gateway settings UI", () => {
     try {
       await slot.findByText("~/.pi/agent/auth.json is not valid JSON.");
       expect(slot.getByText("Invalid JSON")).toBeTruthy();
-      expect(slot.getByText(/No API key found\./)).toBeTruthy();
+      expect(
+        slot.getByText(
+          "Add an override above or configure one of these sources.",
+        ),
+      ).toBeTruthy();
 
       fireEvent.click(slot.getByRole("button", { name: "Re-check sources" }));
-      await slot.findByText("In use");
-      expect(slot.queryByText(/No API key found\./)).toBeNull();
+      await slot.findByRole("button", { name: "Pi auth file" });
       expect(inspectSpy).toHaveBeenCalledTimes(2);
     } finally {
       slot.lifecycle.unmount();

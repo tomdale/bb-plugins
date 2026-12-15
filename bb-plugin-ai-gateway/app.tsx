@@ -10,7 +10,6 @@ import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
@@ -178,12 +177,9 @@ function ModelPickerDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent aria-describedby={undefined} className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
-          <DialogDescription>
-            Select any compatible Vercel AI Gateway model.
-          </DialogDescription>
         </DialogHeader>
         <div className="space-y-3">
           <Input
@@ -329,7 +325,6 @@ export function ModelsSettings() {
       <SettingsList>
         <SettingsListItem
           title="Text completions"
-          description="Thread titles and commit messages"
           control={
             <ModelTaskSelect
               ariaLabel="Text completions model"
@@ -344,40 +339,39 @@ export function ModelsSettings() {
               }}
             />
           }
-        />
-        <SettingsListItem
-          title="Reasoning effort"
-          description="Applied to text completions"
-          control={
-            <Select
-              value={config.reasoningEffort}
-              disabled={saveDisabled}
-              onValueChange={(nextValue) => {
-                const parsed = reasoningEffortSchema.safeParse(nextValue);
-                if (parsed.success) {
-                  updateConfig({ reasoningEffort: parsed.data });
-                }
-              }}
-            >
-              <SelectTrigger
-                aria-label="Reasoning effort"
-                className={SETTINGS_INLINE_SELECT_CLASS}
+        >
+          <SettingsListItem
+            title="Reasoning effort"
+            control={
+              <Select
+                value={config.reasoningEffort}
+                disabled={saveDisabled}
+                onValueChange={(nextValue) => {
+                  const parsed = reasoningEffortSchema.safeParse(nextValue);
+                  if (parsed.success) {
+                    updateConfig({ reasoningEffort: parsed.data });
+                  }
+                }}
               >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent align="end">
-                {reasoningEffortValues.map((effort) => (
-                  <SelectItem key={effort} value={effort}>
-                    {REASONING_EFFORT_LABELS[effort]}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          }
-        />
+                <SelectTrigger
+                  aria-label="Reasoning effort"
+                  className={SETTINGS_INLINE_SELECT_CLASS}
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent align="end">
+                  {reasoningEffortValues.map((effort) => (
+                    <SelectItem key={effort} value={effort}>
+                      {REASONING_EFFORT_LABELS[effort]}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            }
+          />
+        </SettingsListItem>
         <SettingsListItem
           title="Voice input"
-          description="Audio transcription"
           control={
             <ModelTaskSelect
               ariaLabel="Voice input model"
@@ -443,71 +437,140 @@ function CredentialStatusLabel({ check }: { check: CredentialCheck }) {
   );
 }
 
+function nestedCheckDescription(check: CredentialCheck) {
+  const showPath = check.id === "host-pi-auth";
+  if (check.state !== "error" && check.detail !== null) {
+    return showPath ? (
+      <div>
+        <div>{check.location}</div>
+        <div>{check.detail}</div>
+      </div>
+    ) : (
+      check.detail
+    );
+  }
+  return showPath ? check.location : undefined;
+}
+
 export function CredentialsSettings() {
   const credentialsQuery = experimental_useRpcQuery({
     contract: rpcContract,
     method: "inspectCredentials",
     input: {},
   });
+  const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
 
   const inspection = credentialsQuery.data;
 
   if (inspection === undefined) {
-    return (
-      <SettingsList>
-        {credentialsQuery.error ? (
+    if (credentialsQuery.error) {
+      return (
+        <SettingsList dividers={false}>
           <SettingsListMessage tone="error">
             Could not inspect Vercel AI Gateway credential sources.
           </SettingsListMessage>
-        ) : (
-          <SettingsListMessage>Checking credential sources…</SettingsListMessage>
-        )}
+          <SettingsListAction
+            icon="RotateCcw"
+            disabled={credentialsQuery.isFetching}
+            onClick={() => void credentialsQuery.refetch()}
+          >
+            {credentialsQuery.isFetching ? "Checking…" : "Retry"}
+          </SettingsListAction>
+        </SettingsList>
+      );
+    }
+    return (
+      <SettingsList dividers={false}>
+        <SettingsListItem
+          title="API key source"
+          control={
+            <span className="text-xs text-muted-foreground">
+              Checking sources…
+            </span>
+          }
+        />
       </SettingsList>
     );
   }
 
+  const activeIndex = inspection.checks.findIndex((check) => check.active);
+  const activeCheck =
+    activeIndex >= 0 ? inspection.checks[activeIndex]! : null;
+  const hasHigherPriorityError = inspection.checks
+    .slice(0, activeIndex >= 0 ? activeIndex : inspection.checks.length)
+    .some((check) => check.state === "error");
+  const expanded =
+    userExpanded ?? (!inspection.ready || hasHigherPriorityError);
+
+  const summaryDescription = !inspection.ready
+    ? "Add an override above or configure one of these sources."
+    : hasHigherPriorityError
+      ? "A higher-priority source failed; using fallback."
+      : undefined;
+
   return (
-    <SettingsList>
-      {inspection.checks.map((check, index) => (
-        <SettingsListItem
-          key={check.id}
-          leading={
-            <span className="text-xs font-medium tabular-nums text-muted-foreground">
-              {index + 1}
-            </span>
-          }
-          title={check.label}
-          description={
-            check.state !== "error" && check.detail !== null ? (
-              <div>
-                <div>{check.location}</div>
-                <div>{check.detail}</div>
-              </div>
+    <SettingsList dividers={false}>
+      <SettingsListItem
+        title="API key source"
+        description={summaryDescription}
+        control={
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-expanded={expanded}
+            onClick={() => setUserExpanded(!expanded)}
+            className="h-8 gap-1.5 px-2 font-normal text-foreground hover:bg-state-hover"
+          >
+            {activeCheck !== null ? (
+              <>
+                <Icon
+                  name={hasHigherPriorityError ? "AlertTriangle" : "CircleCheck"}
+                  className={
+                    hasHigherPriorityError
+                      ? "size-3.5 text-destructive-text"
+                      : "size-3.5 text-foreground"
+                  }
+                  aria-hidden
+                />
+                <span>{activeCheck.label}</span>
+              </>
             ) : (
-              check.location
-            )
-          }
-          error={
-            check.state === "error" && check.detail !== null
-              ? check.detail
-              : undefined
-          }
-          control={<CredentialStatusLabel check={check} />}
-        />
-      ))}
-      {!inspection.ready ? (
-        <SettingsListMessage tone="error">
-          No API key found. Add an API key override above, set
-          AI_GATEWAY_API_KEY, or configure vercel-ai-gateway in Pi.
-        </SettingsListMessage>
-      ) : null}
-      <SettingsListAction
-        icon="RotateCcw"
-        disabled={credentialsQuery.isFetching}
-        onClick={() => void credentialsQuery.refetch()}
+              <span className="text-destructive-text">No key found</span>
+            )}
+            <Icon
+              name={expanded ? "ChevronDown" : "ChevronRight"}
+              className="size-3.5 text-muted-foreground"
+              aria-hidden
+            />
+          </Button>
+        }
       >
-        {credentialsQuery.isFetching ? "Checking…" : "Re-check sources"}
-      </SettingsListAction>
+        {expanded ? (
+          <>
+            {inspection.checks.map((check) => (
+              <SettingsListItem
+                key={check.id}
+                title={check.label}
+                description={nestedCheckDescription(check)}
+                error={
+                  check.state === "error" && check.detail !== null
+                    ? check.detail
+                    : undefined
+                }
+                control={<CredentialStatusLabel check={check} />}
+              />
+            ))}
+            <SettingsListAction
+              icon="RotateCcw"
+              disabled={credentialsQuery.isFetching}
+              onClick={() => void credentialsQuery.refetch()}
+            >
+              {credentialsQuery.isFetching ? "Checking…" : "Re-check sources"}
+            </SettingsListAction>
+          </>
+        ) : undefined}
+      </SettingsListItem>
     </SettingsList>
   );
 }
@@ -515,7 +578,6 @@ export function CredentialsSettings() {
 export default definePluginApp((app) => {
   app.slots.settingsSection({
     id: "credentials",
-    title: "API key discovery",
     component: CredentialsSettings,
   });
   app.slots.settingsSection({

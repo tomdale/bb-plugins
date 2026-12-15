@@ -69,10 +69,10 @@ Model choices and reasoning effort save immediately to BB plugin storage
 
 ## Credentials and data flow
 
-`server.ts` resolves credentials in order, and **Settings → Installed plugins →
-Vercel AI Gateway → API key discovery** displays this same list live with the
-status of each source (`In use`, `Available`, `Not set`, `File not found`, or
-any read/parse error) plus a **Re-check sources** action:
+`server.ts` resolves credentials in order, and the expandable **API key source**
+row in **Settings → Installed plugins → Vercel AI Gateway** shows the active
+source (expanding automatically when no key is found or a higher-priority source
+fails) with each checked source's status and a **Re-check sources** action:
 
 1. **API key override** in **Settings → Installed plugins → Vercel AI Gateway**
    (server-side secret, mode `0600`).

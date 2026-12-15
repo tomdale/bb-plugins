@@ -60,8 +60,7 @@ export default async function plugin(bb: BbPluginApi) {
     apiKey: {
       type: "string",
       label: "API key override",
-      description:
-        "Optional server-side Vercel AI Gateway key. Leave blank to use Pi's vercel-ai-gateway key or AI_GATEWAY_API_KEY on the primary machine.",
+      description: "Optional. Takes precedence over discovered keys.",
       secret: true,
     },
   });
