@@ -155,14 +155,22 @@ export default experimental_defineHostEntry({
         }
         const args = dryRun
           ? ["delete", "--dry-run", "--json"]
-          : ["delete", "--json"];
+          : ["delete", "--force", "--json"];
         const output = await runCommand(args, {
           cwd: matched.path,
           signal: context.signal,
           timeoutMs: 5 * 60 * 1000,
         });
+        const trimmed = output.trim();
+        // `wf delete --json` prints a shell `cd` hint line before the JSON
+        // envelope when invoked with cwd inside the removed review worktree.
+        const envelopeStart = trimmed.startsWith("{")
+          ? 0
+          : trimmed.indexOf("\n{");
+        const jsonText =
+          envelopeStart > 0 ? trimmed.slice(envelopeStart + 1).trim() : trimmed;
         parseEnvelope(
-          output,
+          jsonText,
           z.object({
             type: z.literal("review-worktree"),
             path: z.string().startsWith("/"),

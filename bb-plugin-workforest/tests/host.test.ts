@@ -258,7 +258,7 @@ describe("host operation lifecycle", () => {
         });
       }
       if (args[0] === "delete") {
-        return JSON.stringify({
+        const envelope = JSON.stringify({
           ok: true,
           data: {
             type: "review-worktree",
@@ -266,6 +266,9 @@ describe("host operation lifecycle", () => {
             path: prPath,
           },
         });
+        return args.includes("--dry-run")
+          ? envelope
+          : `Run: cd ${repoDir}\n${envelope}\n`;
       }
       throw new Error(`Unexpected command: ${args.join(" ")}`);
     });
@@ -306,7 +309,7 @@ describe("host operation lifecycle", () => {
       await host.experimental_call("deleteReview", { path: prPath }),
     ).toEqual({ status: "deleted", selector: "api#42", path: prPath });
     expect(commands.run).toHaveBeenLastCalledWith(
-      ["delete", "--json"],
+      ["delete", "--force", "--json"],
       expect.objectContaining({ cwd: prPath }),
     );
 

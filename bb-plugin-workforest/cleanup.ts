@@ -14,6 +14,7 @@ const BACKOFF_MINUTES = [5, 15, 60, 360] as const;
 const MAX_ATTEMPTS = 10;
 const MAX_HISTORY_ROWS = 200;
 const REVIEW_CACHE_TTL_MS = 10_000;
+const DELETE_REVIEW_TIMEOUT_MS = 5 * 60 * 1000;
 const THREAD_PAGE_SIZE = 500;
 
 function createHostClient(bb: BbPluginApi) {
@@ -619,7 +620,7 @@ export function registerCleanup(
           const outcome = await host.call(
             "deleteReview",
             { path: liveReview.path, ...(dryRun ? { dryRun: true } : {}) },
-            { hostId },
+            { hostId, timeoutMs: DELETE_REVIEW_TIMEOUT_MS },
           );
           if (outcome.status === "already-removed") {
             result.alreadyRemoved.push({
@@ -726,7 +727,7 @@ export function registerCleanup(
             const outcome = await host.call(
               "deleteReview",
               { path: review.path, ...(dryRun ? { dryRun: true } : {}) },
-              { hostId },
+              { hostId, timeoutMs: DELETE_REVIEW_TIMEOUT_MS },
             );
             if (outcome.status === "already-removed") {
               result.alreadyRemoved.push({ selector: review.selector, path });
