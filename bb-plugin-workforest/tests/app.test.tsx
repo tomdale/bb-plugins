@@ -2,7 +2,7 @@
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
-import { bootstrap, detail, entry } from "./fixtures.js";
+import { bootstrap, detail, emptyCleanupStatus, entry } from "./fixtures.js";
 
 let app: Awaited<ReturnType<typeof loadPluginApp>>;
 beforeAll(async () => {
@@ -25,6 +25,7 @@ const handlers = {
   jobs: () => [],
   detail: () => detail,
   templates: () => [],
+  cleanupStatus: () => emptyCleanupStatus,
 };
 describe("Workforest UI", () => {
   it("registers additive navigation, header, homepage, and thread panel slots", () => {

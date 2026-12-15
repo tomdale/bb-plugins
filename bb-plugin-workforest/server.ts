@@ -431,6 +431,7 @@ export default function plugin(bb: BbPluginApi, options?: CleanupOptions) {
       dryRun,
       includeOrphans,
       allUnused,
+      forceDue,
       kinds,
       selector,
     }) =>
@@ -438,6 +439,7 @@ export default function plugin(bb: BbPluginApi, options?: CleanupOptions) {
         dryRun,
         includeOrphans,
         allUnused,
+        forceDue,
         kinds,
         selector,
       }),

@@ -1603,4 +1603,68 @@ describe("top-level worktree and workspace cleanup", () => {
     expect(ctx.entries.has("/code/Repos/next/canary")).toBe(true);
     expect(ctx.entries.has("/code/Repos/api/dirty-wt")).toBe(true);
   });
+
+  it("supports forceDue via runCleanup RPC for queued items still in their grace window", async () => {
+    const baseNow = 1_700_000_000_000;
+    const ctx = await setupCleanup({
+      initialNow: baseNow,
+      settings: { archiveGraceMinutes: 15 },
+      entries: [
+        {
+          selector: "api/fix-auth",
+          type: "worktree",
+          groupName: "api",
+          changeName: "fix-auth",
+          path: "/code/Repos/api/fix-auth",
+          state: "ready",
+          repository: "api",
+          modifiedAtMs: baseNow - 86_400_000,
+        },
+      ],
+    });
+
+    await ctx.harness.behavior.emitThreadEvent("thread.archived", {
+      thread: makeThreadResponse({
+        id: "t-grace",
+        environmentId: "env-wt-fix",
+        archivedAt: baseNow,
+      }),
+    });
+    await ctx.flushEvents();
+
+    // Without forceDue, the queued worktree waits for its grace window.
+    const deferred = (await ctx.harness.behavior.callRpc("runCleanup", {
+      hostId: "h1",
+      dryRun: true,
+      kinds: ["worktree"],
+      selector: "api/fix-auth",
+    })) as CleanupRunResult;
+    expect(deferred.deleted).toEqual([]);
+
+    // With forceDue: true, dry-run checks it immediately without deleting.
+    const preview = (await ctx.harness.behavior.callRpc("runCleanup", {
+      hostId: "h1",
+      dryRun: true,
+      forceDue: true,
+      kinds: ["worktree"],
+      selector: "api/fix-auth",
+    })) as CleanupRunResult;
+    expect(preview.deleted.map((item) => item.selector)).toEqual([
+      "api/fix-auth",
+    ]);
+    expect(ctx.entries.has("/code/Repos/api/fix-auth")).toBe(true);
+
+    // Live run with forceDue: true deletes it safely.
+    const deleted = (await ctx.harness.behavior.callRpc("runCleanup", {
+      hostId: "h1",
+      dryRun: false,
+      forceDue: true,
+      kinds: ["worktree"],
+      selector: "api/fix-auth",
+    })) as CleanupRunResult;
+    expect(deleted.deleted.map((item) => item.selector)).toEqual([
+      "api/fix-auth",
+    ]);
+    expect(ctx.entries.has("/code/Repos/api/fix-auth")).toBe(false);
+  });
 });

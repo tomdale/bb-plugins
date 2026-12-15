@@ -1,7 +1,31 @@
-import type { ReactNode } from "react";
+import type { ReactElement, ReactNode } from "react";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "../components/ui/tooltip.js";
 export const selectClass =
   "h-9 min-w-0 rounded-md border border-input bg-background px-3 text-sm text-foreground";
 export const muted = "text-sm text-muted-foreground";
+export function Hint({
+  label,
+  path,
+  children,
+}: {
+  label: string;
+  path?: string;
+  children: ReactElement;
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>{children}</TooltipTrigger>
+      <TooltipContent className="space-y-0.5">
+        <p>{label}</p>
+        {path && <p className="font-mono text-[11px] opacity-80">{path}</p>}
+      </TooltipContent>
+    </Tooltip>
+  );
+}
 export function ErrorMessage({ message }: { message?: string }) {
   return message ? (
     <p

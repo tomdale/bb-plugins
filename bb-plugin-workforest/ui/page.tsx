@@ -7,8 +7,10 @@ import { useState } from "react";
 import { Button } from "../components/ui/button.js";
 import { Icon } from "../components/ui/icon.js";
 import { Input } from "../components/ui/input.js";
+import { TooltipProvider } from "../components/ui/tooltip.js";
 import type { Bootstrap, Job, rpcContract } from "../contracts.js";
 import { useResource } from "../hooks/use-resource.js";
+import { CleanupSection } from "./cleanup-section.js";
 import { CreateDialog } from "./dialogs.js";
 import {
   Empty,
@@ -42,67 +44,70 @@ export function WorkforestPage({ subPath }: PluginNavPanelProps) {
     "";
   const [create, setCreate] = useState(false);
   return (
-    <div className="h-full min-h-0 overflow-y-auto">
-      <div className="mx-auto max-w-7xl space-y-4 p-4 md:p-5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h1 className="text-lg font-semibold">Checkouts</h1>
-            <p className={muted}>
-              Browse by repository or workspace. Select a change to work on it.
-            </p>
+    <TooltipProvider delayDuration={300}>
+      <div className="h-full min-h-0 overflow-y-auto">
+        <div className="mx-auto max-w-7xl space-y-4 p-4 md:p-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h1 className="text-lg font-semibold">Checkouts</h1>
+              <p className={muted}>
+                Browse by repository or workspace. Select a change to work on
+                it.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <select
+                className={selectClass}
+                aria-label="Machine"
+                value={hostId}
+                onChange={(event) =>
+                  navigate.toPluginPanel("workspaces", {
+                    subPath: pathFor(event.target.value),
+                  })
+                }
+              >
+                {!hostId && <option value="">Choose a machine</option>}
+                {bootstrap.data?.hosts.map((host) => (
+                  <option key={host.id} value={host.id}>
+                    {host.name}
+                    {host.status !== "connected" ? " · offline" : ""}
+                  </option>
+                ))}
+              </select>
+              <Button
+                disabled={
+                  !hostId ||
+                  bootstrap.data?.hosts.find((host) => host.id === hostId)
+                    ?.status !== "connected"
+                }
+                onClick={() => setCreate(true)}
+              >
+                <Icon name="Plus" className="size-4" />
+                New workspace
+              </Button>
+            </div>
           </div>
-          <div className="flex items-center gap-2">
-            <select
-              className={selectClass}
-              aria-label="Machine"
-              value={hostId}
-              onChange={(event) =>
-                navigate.toPluginPanel("workspaces", {
-                  subPath: pathFor(event.target.value),
-                })
-              }
-            >
-              {!hostId && <option value="">Choose a machine</option>}
-              {bootstrap.data?.hosts.map((host) => (
-                <option key={host.id} value={host.id}>
-                  {host.name}
-                  {host.status !== "connected" ? " · offline" : ""}
-                </option>
-              ))}
-            </select>
-            <Button
-              disabled={
-                !hostId ||
-                bootstrap.data?.hosts.find((host) => host.id === hostId)
-                  ?.status !== "connected"
-              }
-              onClick={() => setCreate(true)}
-            >
-              <Icon name="Plus" className="size-4" />
-              New workspace
-            </Button>
-          </div>
+          <ErrorMessage message={bootstrap.error} />
+          {!bootstrap.data ? (
+            <Empty>Loading machines…</Empty>
+          ) : !hostId ? (
+            <Empty>
+              Connect a BB machine with Workforest installed to get started.
+            </Empty>
+          ) : (
+            <Browser
+              key={hostId}
+              hostId={hostId}
+              selected={route.selector}
+              bootstrap={bootstrap.data}
+            />
+          )}
+          {create && hostId && (
+            <CreateDialog hostId={hostId} close={() => setCreate(false)} />
+          )}
         </div>
-        <ErrorMessage message={bootstrap.error} />
-        {!bootstrap.data ? (
-          <Empty>Loading machines…</Empty>
-        ) : !hostId ? (
-          <Empty>
-            Connect a BB machine with Workforest installed to get started.
-          </Empty>
-        ) : (
-          <Browser
-            key={hostId}
-            hostId={hostId}
-            selected={route.selector}
-            bootstrap={bootstrap.data}
-          />
-        )}
-        {create && hostId && (
-          <CreateDialog hostId={hostId} close={() => setCreate(false)} />
-        )}
       </div>
-    </div>
+    </TooltipProvider>
   );
 }
 
@@ -156,6 +161,15 @@ export function Browser({
     <>
       <ErrorMessage message={inventory.error} />
       <Jobs hostId={hostId} />
+      <CleanupSection
+        hostId={hostId}
+        onSelectEntry={(selector) =>
+          navigate.toPluginPanel("workspaces", {
+            subPath: pathFor(hostId, selector),
+          })
+        }
+        onMutated={inventory.refresh}
+      />
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-2">
         <div
           className="flex flex-wrap gap-1"

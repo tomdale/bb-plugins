@@ -1,4 +1,4 @@
-import type { Detail, Entry } from "../contracts.js";
+import type { CleanupStatus, Detail, Entry } from "../contracts.js";
 export const entry: Entry = {
   selector: "app/fix-auth",
   type: "worktree",
@@ -43,4 +43,21 @@ export const bootstrap = {
   projects: [
     { id: "p1", name: "App", sources: [{ hostId: "h1", path: entry.path }] },
   ],
+};
+export const emptyCleanupStatus: CleanupStatus = {
+  hostId: "h1",
+  settings: {
+    autoCleanupReviewsOnArchive: true,
+    autoCleanupWorkspacesOnArchive: true,
+    archiveGraceMinutes: 15,
+    retryUnmergedDays: 14,
+    reviewOrphanSweepMode: "preview",
+    reviewOrphanMinAgeDays: 7,
+    workspaceOrphanSweepMode: "preview",
+    workspaceOrphanMinAgeDays: 7,
+  },
+  reviews: [],
+  entries: [],
+  queue: [],
+  history: [],
 };

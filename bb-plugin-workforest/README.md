@@ -70,9 +70,12 @@ before acquiring the role.
 - **Setup operations:** inspect recorded logs and retry failed setup.
   Long-running operations stay on the host with a worker lease, with bounded
   recent results in the UI.
-- **Cleanup safety:** run Workforest's dry-run checks and review blockers in
-  the detail panel. Automated cleanup runs separately through background
-  schedules and the CLI (see **Cleanup** below).
+- **Cleanup:** inspect queued post-archive checkouts, blocked checkouts with
+  blocker reasons, reclaimable orphans, and recent cleanup history in the
+  Workforest panel. Run dry-run previews or confirmed non-forced cleanups
+  directly from the panel, or use background schedules and the CLI (see
+  **Cleanup** below). The checkout detail panel also runs Workforest's
+  standalone dry-run safety check.
 
 ## Requirements
 
@@ -188,8 +191,8 @@ manually.
 
 ## Current limits
 
-- No interactive cleanup UI panel, nested task lane auto-cleanup, thread
-  migration, PR review creation, template editing, or cache repair UI.
+- No nested task lane auto-cleanup, thread migration, PR review creation,
+  template editing, or cache repair UI.
 - Thread launch uses project defaults; change provider/model/permissions in BB's
   project/thread controls. The host's native new-thread composer cannot preserve
   an explicit unmanaged checkout path, so this plugin uses an explicit-path

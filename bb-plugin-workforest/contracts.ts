@@ -378,6 +378,7 @@ export const rpcContract = defineRpcContract({
         dryRun: z.boolean().optional(),
         includeOrphans: z.boolean().optional(),
         allUnused: z.boolean().optional(),
+        forceDue: z.boolean().optional(),
         kinds: z.array(cleanupKindSchema).min(1).optional(),
         selector: z.string().trim().min(1).max(200).optional(),
       })
