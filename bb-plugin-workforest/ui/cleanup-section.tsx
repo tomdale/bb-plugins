@@ -752,7 +752,7 @@ export function CleanupSection({
                           </div>
                           {preview && <RowPreviewLine preview={preview} />}
                         </div>
-                        <span className="shrink-0 text-xs text-muted-foreground">
+                        <span className="w-20 shrink-0 text-right text-xs text-muted-foreground">
                           {cleanupKindLabel(entry.item.kind)}
                         </span>
                         <div className="flex shrink-0 items-center gap-1">
@@ -829,7 +829,7 @@ export function CleanupSection({
                           </p>
                           {preview && <RowPreviewLine preview={preview} />}
                         </div>
-                        <span className="shrink-0 text-xs text-muted-foreground">
+                        <span className="w-20 shrink-0 text-right text-xs text-muted-foreground">
                           {cleanupKindLabel(entry.item.kind)}
                         </span>
                         <Hint
@@ -940,7 +940,7 @@ export function CleanupSection({
                             )}
                             {preview && <RowPreviewLine preview={preview} />}
                           </div>
-                          <span className="shrink-0 text-xs text-muted-foreground">
+                          <span className="w-20 shrink-0 text-right text-xs text-muted-foreground">
                             {cleanupKindLabel(item.kind)}
                           </span>
                           <Hint
@@ -1046,11 +1046,11 @@ export function CleanupSection({
                           </p>
                         )}
                       </div>
-                      <span className="shrink-0 text-xs text-muted-foreground">
+                      <span className="w-20 shrink-0 text-right text-xs text-muted-foreground">
                         {cleanupKindLabel(item.kind)}
                       </span>
                       <span
-                        className={`shrink-0 text-xs ${isFailureOutcome(item.outcome) ? "text-destructive" : "text-muted-foreground"}`}
+                        className={`w-28 shrink-0 text-right text-xs ${isFailureOutcome(item.outcome) ? "text-destructive" : "text-muted-foreground"}`}
                       >
                         {cleanupOutcomeLabel(item.outcome)}
                       </span>

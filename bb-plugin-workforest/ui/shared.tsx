@@ -19,9 +19,11 @@ export function Hint({
   return (
     <Tooltip>
       <TooltipTrigger asChild>{children}</TooltipTrigger>
-      <TooltipContent className="space-y-0.5">
+      <TooltipContent className="space-y-0.5 border border-border bg-popover text-popover-foreground shadow-md">
         <p>{label}</p>
-        {path && <p className="font-mono text-[11px] opacity-80">{path}</p>}
+        {path && (
+          <p className="font-mono text-[11px] text-muted-foreground">{path}</p>
+        )}
       </TooltipContent>
     </Tooltip>
   );
