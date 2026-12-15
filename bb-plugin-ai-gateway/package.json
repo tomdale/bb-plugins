@@ -29,7 +29,13 @@
     "skills": []
   },
   "bbMarketplace": {
-    "category": "agents-and-providers"
+    "category": "agents-and-providers",
+    "screenshots": [
+      "./screenshots/settings.png",
+      "./screenshots/model-picker.png",
+      "./screenshots/credential-discovery.png",
+      "./screenshots/ai-services.png"
+    ]
   },
   "dependencies": {
     "@get-bb/plugin-sdk": "0.6.324",
@@ -77,6 +83,7 @@
     "host.ts",
     "lib",
     "models.ts",
+    "screenshots",
     "server.ts",
     "tsconfig.json",
     "dist"
