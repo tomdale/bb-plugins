@@ -27,8 +27,12 @@ beforeAll(() => {
 describe("ai-gateway settings UI", () => {
   it("loads model config, opens Other… dialog, filters models, and saves selection", async () => {
     const app = await loadPluginApp(() => import("./app.tsx"));
-    expect(app.settingsSections).toHaveLength(1);
-    expect(app.settingsSections[0]!.title).toBe("Models");
+    expect(app.settingsSections.map((s) => s.id)).toEqual([
+      "credentials",
+      "models",
+    ]);
+    const modelsSection = app.settingsSections.find((s) => s.id === "models")!;
+    expect(modelsSection.title).toBe("Models");
 
     let stored = {
       textModel: "anthropic/claude-haiku-5.5",
@@ -71,7 +75,7 @@ describe("ai-gateway settings UI", () => {
     });
 
     const slot = renderSlot(
-      app.settingsSections[0]!,
+      modelsSection,
       {},
       {
         pluginId: "ai-gateway",
@@ -138,6 +142,97 @@ describe("ai-gateway settings UI", () => {
       await waitFor(() => {
         expect(stored.transcriptionModel).toBe("elevenlabs/scribe-v2");
       });
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it("shows ordered API key discovery sources, failure details, and re-check action", async () => {
+    const app = await loadPluginApp(() => import("./app.tsx"));
+    const credentialsSection = app.settingsSections.find(
+      (s) => s.id === "credentials",
+    )!;
+    expect(credentialsSection.title).toBe("API key discovery");
+
+    let callCount = 0;
+    const inspectSpy = vi.fn(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return {
+          ready: false,
+          activeSourceId: null,
+          checks: [
+            {
+              id: "plugin-override",
+              label: "API key override",
+              location: "Plugin settings",
+              state: "missing",
+              found: false,
+              active: false,
+              summary: "Not set",
+              detail: null,
+            },
+            {
+              id: "host-pi-auth",
+              label: "Pi auth file",
+              location: "~/.pi/agent/auth.json",
+              state: "error",
+              found: false,
+              active: false,
+              summary: "Invalid JSON",
+              detail: "~/.pi/agent/auth.json is not valid JSON.",
+            },
+          ],
+        };
+      }
+      return {
+        ready: true,
+        activeSourceId: "host-pi-auth",
+        checks: [
+          {
+            id: "plugin-override",
+            label: "API key override",
+            location: "Plugin settings",
+            state: "missing",
+            found: false,
+            active: false,
+            summary: "Not set",
+            detail: null,
+          },
+          {
+            id: "host-pi-auth",
+            label: "Pi auth file",
+            location: "~/.pi/agent/auth.json",
+            state: "found",
+            found: true,
+            active: true,
+            summary: "Found",
+            detail: null,
+          },
+        ],
+      };
+    });
+
+    const slot = renderSlot(
+      credentialsSection,
+      {},
+      {
+        pluginId: "ai-gateway",
+        rpc: {
+          inspectCredentials: inspectSpy,
+        },
+      },
+    );
+
+    try {
+      await slot.findByText("~/.pi/agent/auth.json is not valid JSON.");
+      expect(slot.getByText("Invalid JSON")).toBeTruthy();
+      expect(slot.getByText(/No API key found\./)).toBeTruthy();
+
+      fireEvent.click(slot.getByRole("button", { name: "Re-check sources" }));
+      await slot.findByText("In use");
+      expect(slot.queryByText(/No API key found\./)).toBeNull();
+      expect(inspectSpy).toHaveBeenCalledTimes(2);
     } finally {
       slot.lifecycle.unmount();
     }

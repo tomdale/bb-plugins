@@ -5,7 +5,7 @@ Route BB's background helper tasks through [Vercel AI Gateway](https://vercel.co
 - One `ai-gateway` (**Vercel AI Gateway**) service in **Settings → AI services** covering **Thread titles**, **Commit messages**, and **Voice input**.
 - Curated model pickers in **Settings → Installed plugins → Vercel AI Gateway** defaulting to `anthropic/claude-haiku-5.5` (with `reasoning_effort` set to `None`) for text completions and `openai/gpt-transcribe` for voice input.
 - An **Other…** search dialog that loads every compatible language or HTTP transcription model from `https://ai-gateway.vercel.sh/v1/models`, including models enabled on your Gateway team.
-- Automatic reuse of Pi's `vercel-ai-gateway` key on your primary machine, `AI_GATEWAY_API_KEY`, or an optional server-side **API key override** stored with mode `0600`.
+- Automatic reuse of Pi's `vercel-ai-gateway` key on your primary machine, `AI_GATEWAY_API_KEY`, or an optional server-side **API key override** stored with mode `0600`, with an **API key discovery** list in plugin settings showing each checked source in precedence order and which key is active.
 
 ## How it works
 

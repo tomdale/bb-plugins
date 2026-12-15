@@ -452,4 +452,132 @@ describe("ai-gateway plugin server", () => {
       await harness.lifecycle.dispose();
     }
   });
+
+  it("reports ordered credential discovery and marks the highest-precedence found source active", async () => {
+    delete process.env.AI_GATEWAY_API_KEY;
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "ai-gateway",
+      settings: { apiKey: "vck_override_secret" },
+      sdk: {
+        system: {
+          config: async () => ({ primaryHostId: "host_primary" }),
+        },
+      },
+      experimental_callHostRpc: async ({ method }) => {
+        expect(method).toBe("inspectCredentials");
+        return {
+          piAuth: {
+            location: "~/.pi/agent/auth.json",
+            state: "found",
+            found: true,
+            summary: "Found",
+            detail: null,
+          },
+          envKey: {
+            location: "Primary machine environment",
+            state: "missing",
+            found: false,
+            summary: "Not set",
+            detail: null,
+          },
+        };
+      },
+    });
+    try {
+      await plugin(bb);
+      const report = await harness.behavior.callRpc("inspectCredentials", {});
+      expect(report).toEqual({
+        ready: true,
+        activeSourceId: "plugin-override",
+        checks: [
+          {
+            id: "plugin-override",
+            label: "API key override",
+            location: "Plugin settings",
+            state: "found",
+            found: true,
+            active: true,
+            summary: "Found",
+            detail: null,
+          },
+          {
+            id: "server-env",
+            label: "Server AI_GATEWAY_API_KEY",
+            location: "BB server process environment",
+            state: "missing",
+            found: false,
+            active: false,
+            summary: "Not set",
+            detail: null,
+          },
+          {
+            id: "host-pi-auth",
+            label: "Pi auth file",
+            location: "~/.pi/agent/auth.json",
+            state: "found",
+            found: true,
+            active: false,
+            summary: "Found",
+            detail: null,
+          },
+          {
+            id: "host-env",
+            label: "Host AI_GATEWAY_API_KEY",
+            location: "Primary machine environment",
+            state: "missing",
+            found: false,
+            active: false,
+            summary: "Not set",
+            detail: null,
+          },
+        ],
+      });
+      expect(JSON.stringify(report)).not.toContain("vck_override_secret");
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("surfaces host errors in inspectCredentials without failing the RPC", async () => {
+    delete process.env.AI_GATEWAY_API_KEY;
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "ai-gateway",
+      sdk: {
+        system: {
+          config: async () => ({ primaryHostId: "host_primary" }),
+        },
+      },
+      experimental_callHostRpc: async () => {
+        throw new Error("Host daemon disconnected");
+      },
+    });
+    try {
+      await plugin(bb);
+      const report = await harness.behavior.callRpc("inspectCredentials", {});
+      expect(report).toMatchObject({
+        ready: false,
+        activeSourceId: null,
+      });
+      expect(
+        (report as { checks: Array<{ id: string; state: string; summary: string; detail: string | null }> }).checks.filter(
+          (c) => c.id === "host-pi-auth" || c.id === "host-env",
+        ),
+      ).toEqual([
+        expect.objectContaining({
+          id: "host-pi-auth",
+          state: "error",
+          summary: "Unreachable",
+          detail: "Host daemon disconnected",
+        }),
+        expect.objectContaining({
+          id: "host-env",
+          state: "error",
+          summary: "Unreachable",
+          detail: "Host daemon disconnected",
+        }),
+      ]);
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
 });

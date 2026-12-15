@@ -27,10 +27,11 @@ import {
 import {
   SETTINGS_INLINE_SELECT_CLASS,
   SettingsList,
+  SettingsListAction,
   SettingsListItem,
   SettingsListMessage,
 } from "@/components/ui/settings-section";
-import { rpcContract } from "./contract.js";
+import { rpcContract, type CredentialCheck } from "./contract.js";
 import {
   displayModelLabel,
   filterModelsByQuery,
@@ -416,7 +417,107 @@ export function ModelsSettings() {
   );
 }
 
+function CredentialStatusLabel({ check }: { check: CredentialCheck }) {
+  if (check.active) {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
+        <Icon
+          name="CircleCheck"
+          className="size-3.5 text-foreground"
+          aria-hidden
+        />
+        In use
+      </span>
+    );
+  }
+  if (check.found) {
+    return <span className="text-xs text-muted-foreground">Available</span>;
+  }
+  if (check.state === "error") {
+    return (
+      <span className="text-xs text-destructive-text">{check.summary}</span>
+    );
+  }
+  return (
+    <span className="text-xs text-muted-foreground">{check.summary}</span>
+  );
+}
+
+export function CredentialsSettings() {
+  const credentialsQuery = experimental_useRpcQuery({
+    contract: rpcContract,
+    method: "inspectCredentials",
+    input: {},
+  });
+
+  const inspection = credentialsQuery.data;
+
+  if (inspection === undefined) {
+    return (
+      <SettingsList>
+        {credentialsQuery.error ? (
+          <SettingsListMessage tone="error">
+            Could not inspect Vercel AI Gateway credential sources.
+          </SettingsListMessage>
+        ) : (
+          <SettingsListMessage>Checking credential sources…</SettingsListMessage>
+        )}
+      </SettingsList>
+    );
+  }
+
+  return (
+    <SettingsList>
+      {inspection.checks.map((check, index) => (
+        <SettingsListItem
+          key={check.id}
+          leading={
+            <span className="text-xs font-medium tabular-nums text-muted-foreground">
+              {index + 1}
+            </span>
+          }
+          title={check.label}
+          description={
+            check.state !== "error" && check.detail !== null ? (
+              <div>
+                <div>{check.location}</div>
+                <div>{check.detail}</div>
+              </div>
+            ) : (
+              check.location
+            )
+          }
+          error={
+            check.state === "error" && check.detail !== null
+              ? check.detail
+              : undefined
+          }
+          control={<CredentialStatusLabel check={check} />}
+        />
+      ))}
+      {!inspection.ready ? (
+        <SettingsListMessage tone="error">
+          No API key found. Add an API key override above, set
+          AI_GATEWAY_API_KEY, or configure vercel-ai-gateway in Pi.
+        </SettingsListMessage>
+      ) : null}
+      <SettingsListAction
+        icon="RotateCcw"
+        disabled={credentialsQuery.isFetching}
+        onClick={() => void credentialsQuery.refetch()}
+      >
+        {credentialsQuery.isFetching ? "Checking…" : "Re-check sources"}
+      </SettingsListAction>
+    </SettingsList>
+  );
+}
+
 export default definePluginApp((app) => {
+  app.slots.settingsSection({
+    id: "credentials",
+    title: "API key discovery",
+    component: CredentialsSettings,
+  });
   app.slots.settingsSection({
     id: "models",
     title: "Models",

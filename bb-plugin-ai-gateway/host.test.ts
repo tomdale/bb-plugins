@@ -224,4 +224,35 @@ describe("host entry", () => {
       await harness.experimental_dispose();
     }
   });
+
+  it("inspects host credentials without exposing the key", async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "bb-ai-gateway-host-"));
+    process.env.PI_CODING_AGENT_DIR = tempDir;
+    delete process.env.AI_GATEWAY_API_KEY;
+    await writeFile(
+      join(tempDir, "auth.json"),
+      JSON.stringify({
+        "vercel-ai-gateway": { type: "api_key", key: "vck_secret_host_key" },
+      }),
+      "utf8",
+    );
+
+    const harness = experimental_createHostEntryHarness(hostEntry);
+    try {
+      const report = await harness.experimental_call("inspectCredentials", {});
+      expect(report.piAuth).toMatchObject({
+        state: "found",
+        found: true,
+        summary: "Found",
+      });
+      expect(report.envKey).toMatchObject({
+        state: "missing",
+        found: false,
+        summary: "Not set",
+      });
+      expect(JSON.stringify(report)).not.toContain("vck_secret_host_key");
+    } finally {
+      await harness.experimental_dispose();
+    }
+  });
 });

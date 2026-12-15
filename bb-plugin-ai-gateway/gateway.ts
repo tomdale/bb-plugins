@@ -6,6 +6,7 @@ import {
   gatewayModelIdSchema,
   MAX_HINT_CHARS,
   reasoningEffortSchema,
+  type HostCredentialsInspection,
   type ModelCatalogItem,
   type ReasoningEffort,
 } from "./contract.js";
@@ -528,6 +529,152 @@ export interface ResolveHostGatewayKeyOptions {
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
   readFileImpl?: (path: string, encoding: "utf8") => Promise<string>;
+}
+
+export function formatDisplayPath(
+  filePath: string,
+  homeDir: string = homedir(),
+): string {
+  const normalizedHome = homeDir.replace(/[\\/]+$/, "");
+  if (
+    normalizedHome.length > 0 &&
+    (filePath === normalizedHome ||
+      filePath.startsWith(`${normalizedHome}/`) ||
+      filePath.startsWith(`${normalizedHome}\\`))
+  ) {
+    return `~${filePath.slice(normalizedHome.length)}`;
+  }
+  return filePath;
+}
+
+/**
+ * Probes host-side credential sources without exposing any secret values,
+ * returning what was checked and why each source matched or did not match.
+ */
+export async function inspectHostGatewayCredentials({
+  env = process.env,
+  homeDir = homedir(),
+  readFileImpl = readFile,
+}: ResolveHostGatewayKeyOptions = {}): Promise<HostCredentialsInspection> {
+  const authPath = resolvePiAuthPath(env, homeDir);
+  const displayAuthPath = formatDisplayPath(authPath, homeDir);
+
+  let piAuth: HostCredentialsInspection["piAuth"];
+  let rawFile: string | null = null;
+  try {
+    rawFile = await readFileImpl(authPath, "utf8");
+  } catch (error) {
+    const code =
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      typeof error.code === "string"
+        ? error.code
+        : null;
+    if (code === "ENOENT") {
+      piAuth = {
+        location: displayAuthPath,
+        state: "missing",
+        found: false,
+        summary: "File not found",
+        detail: null,
+      };
+    } else {
+      piAuth = {
+        location: displayAuthPath,
+        state: "error",
+        found: false,
+        summary: "Unreadable",
+        detail: code
+          ? `Could not read ${displayAuthPath} (${code}).`
+          : `Could not read ${displayAuthPath}.`,
+      };
+    }
+  }
+
+  if (rawFile !== null) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawFile);
+    } catch {
+      piAuth = {
+        location: displayAuthPath,
+        state: "error",
+        found: false,
+        summary: "Invalid JSON",
+        detail: `${displayAuthPath} is not valid JSON.`,
+      };
+      parsed = null;
+    }
+
+    if (parsed !== null) {
+      if (typeof parsed !== "object" || Array.isArray(parsed)) {
+        piAuth = {
+          location: displayAuthPath,
+          state: "error",
+          found: false,
+          summary: "Invalid format",
+          detail: `${displayAuthPath} must contain a JSON object.`,
+        };
+      } else if (!("vercel-ai-gateway" in parsed)) {
+        piAuth = {
+          location: displayAuthPath,
+          state: "missing",
+          found: false,
+          summary: "No entry",
+          detail: "No vercel-ai-gateway entry in auth.json.",
+        };
+      } else {
+        const entry = (parsed as Record<string, unknown>)["vercel-ai-gateway"];
+        if (
+          typeof entry === "object" &&
+          entry !== null &&
+          !Array.isArray(entry) &&
+          "type" in entry &&
+          entry.type === "api_key" &&
+          "key" in entry &&
+          typeof entry.key === "string" &&
+          entry.key.trim().length > 0
+        ) {
+          piAuth = {
+            location: displayAuthPath,
+            state: "found",
+            found: true,
+            summary: "Found",
+            detail: null,
+          };
+        } else {
+          piAuth = {
+            location: displayAuthPath,
+            state: "error",
+            found: false,
+            summary: "Missing key",
+            detail:
+              "vercel-ai-gateway entry is present without a non-empty api_key.",
+          };
+        }
+      }
+    }
+  }
+
+  const hasHostEnvKey = Boolean(env.AI_GATEWAY_API_KEY?.trim());
+  const envKey: HostCredentialsInspection["envKey"] = hasHostEnvKey
+    ? {
+        location: "Primary machine environment",
+        state: "found",
+        found: true,
+        summary: "Found",
+        detail: null,
+      }
+    : {
+        location: "Primary machine environment",
+        state: "missing",
+        found: false,
+        summary: "Not set",
+        detail: null,
+      };
+
+  return { piAuth: piAuth!, envKey };
 }
 
 /**

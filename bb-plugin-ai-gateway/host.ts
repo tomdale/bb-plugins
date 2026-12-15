@@ -3,6 +3,7 @@ import { hostContract } from "./contract.js";
 import {
   completeWithGateway,
   fetchGatewayModelCatalog,
+  inspectHostGatewayCredentials,
   MISSING_KEY_MESSAGE,
   resolveHostGatewayKey,
   sanitizeErrorMessage,
@@ -12,6 +13,7 @@ import {
 export default experimental_defineHostEntry({
   contract: hostContract,
   handlers: {
+    inspectCredentials: async () => inspectHostGatewayCredentials(),
     status: async () => {
       const apiKey = await resolveHostGatewayKey();
       if (apiKey === null) {

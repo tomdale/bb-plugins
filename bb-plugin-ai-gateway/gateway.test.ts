@@ -9,6 +9,8 @@ import {
   extractGatewayError,
   extractTranscriptionText,
   fetchGatewayModelCatalog,
+  formatDisplayPath,
+  inspectHostGatewayCredentials,
   normalizeAudioMediaType,
   resolveHostGatewayKey,
   resolvePiAuthPath,
@@ -533,6 +535,103 @@ describe("extractCompatibleCatalog and fetchGatewayModelCatalog", () => {
     expect(fetchMock.mock.calls[0]![0]).toBe(AI_GATEWAY_MODELS_URL);
     expect(fetchMock.mock.calls[0]![1]?.headers).toEqual({
       authorization: "Bearer vck_catalog_key",
+    });
+  });
+});
+
+describe("inspectHostGatewayCredentials", () => {
+  it("collapses the home directory prefix for display", () => {
+    expect(formatDisplayPath("/tmp/home/.pi/agent/auth.json", "/tmp/home")).toBe(
+      "~/.pi/agent/auth.json",
+    );
+    expect(formatDisplayPath("/opt/pi/auth.json", "/tmp/home")).toBe(
+      "/opt/pi/auth.json",
+    );
+  });
+
+  it("reports found Pi auth and missing host env without leaking secrets", async () => {
+    const secret = "vck_never_expose_me";
+    const report = await inspectHostGatewayCredentials({
+      env: {},
+      homeDir: "/tmp/home",
+      readFileImpl: async () =>
+        JSON.stringify({
+          "vercel-ai-gateway": { type: "api_key", key: secret },
+        }),
+    });
+    expect(report).toEqual({
+      piAuth: {
+        location: "~/.pi/agent/auth.json",
+        state: "found",
+        found: true,
+        summary: "Found",
+        detail: null,
+      },
+      envKey: {
+        location: "Primary machine environment",
+        state: "missing",
+        found: false,
+        summary: "Not set",
+        detail: null,
+      },
+    });
+    expect(JSON.stringify(report)).not.toContain(secret);
+  });
+
+  it("distinguishes missing file, invalid JSON, missing entry, and empty key", async () => {
+    const enoent = Object.assign(new Error("not found"), { code: "ENOENT" });
+    const missingFile = await inspectHostGatewayCredentials({
+      env: { AI_GATEWAY_API_KEY: "vck_env" },
+      homeDir: "/tmp/home",
+      readFileImpl: async () => {
+        throw enoent;
+      },
+    });
+    expect(missingFile.piAuth).toMatchObject({
+      state: "missing",
+      found: false,
+      summary: "File not found",
+    });
+    expect(missingFile.envKey).toMatchObject({
+      state: "found",
+      found: true,
+      summary: "Found",
+    });
+
+    const badJson = await inspectHostGatewayCredentials({
+      env: {},
+      homeDir: "/tmp/home",
+      readFileImpl: async () => "{broken",
+    });
+    expect(badJson.piAuth).toMatchObject({
+      state: "error",
+      found: false,
+      summary: "Invalid JSON",
+    });
+
+    const noEntry = await inspectHostGatewayCredentials({
+      env: {},
+      homeDir: "/tmp/home",
+      readFileImpl: async () => JSON.stringify({ other: {} }),
+    });
+    expect(noEntry.piAuth).toMatchObject({
+      state: "missing",
+      found: false,
+      summary: "No entry",
+    });
+
+    const emptyKey = await inspectHostGatewayCredentials({
+      env: {},
+      homeDir: "/tmp/home",
+      readFileImpl: async () =>
+        JSON.stringify({
+          "vercel-ai-gateway": { type: "api_key", key: "   " },
+        }),
+    });
+    expect(emptyKey.piAuth).toMatchObject({
+      state: "error",
+      found: false,
+      summary: "Missing key",
     });
   });
 });

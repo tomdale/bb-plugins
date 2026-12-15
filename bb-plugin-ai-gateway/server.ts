@@ -4,6 +4,8 @@ import {
   MAX_AUDIO_BYTES,
   MAX_HINT_CHARS,
   rpcContract,
+  type CredentialCheck,
+  type CredentialsInspection,
   type ModelCatalogItem,
   type ModelConfig,
 } from "./contract.js";
@@ -66,6 +68,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   settings.onChange(() => {
     cachedCatalog = null;
+    bb.rpc.experimental_invalidate(["credentials"]);
   });
 
   async function readConfig(): Promise<ModelConfig> {
@@ -146,6 +149,142 @@ export default async function plugin(bb: BbPluginApi) {
     return cachedCatalog;
   }
 
+  async function inspectCredentials(
+    signal?: AbortSignal,
+  ): Promise<CredentialsInspection> {
+    const { apiKey } = await settings.get();
+    const checks: Omit<CredentialCheck, "active">[] = [];
+
+    const hasOverride = Boolean(apiKey?.trim());
+    checks.push({
+      id: "plugin-override",
+      label: "API key override",
+      location: "Plugin settings",
+      state: hasOverride ? "found" : "missing",
+      found: hasOverride,
+      summary: hasOverride ? "Found" : "Not set",
+      detail: null,
+    });
+
+    if (resolveEnvironmentKey !== null) {
+      let hasBbEnv = false;
+      let bbEnvError: string | null = null;
+      try {
+        hasBbEnv = Boolean(
+          (await resolveEnvironmentKey({ scope: "global" }))?.trim(),
+        );
+      } catch (error) {
+        bbEnvError =
+          error instanceof Error
+            ? sanitizeErrorMessage(error.message) || "Could not read variable."
+            : "Could not read variable.";
+      }
+      checks.push({
+        id: "bb-env",
+        label: "BB AI_GATEWAY_API_KEY",
+        location: "BB environment variables (global)",
+        state: bbEnvError ? "error" : hasBbEnv ? "found" : "missing",
+        found: hasBbEnv,
+        summary: bbEnvError ? "Error" : hasBbEnv ? "Found" : "Not set",
+        detail: bbEnvError,
+      });
+    }
+
+    const hasServerEnv = Boolean(process.env.AI_GATEWAY_API_KEY?.trim());
+    checks.push({
+      id: "server-env",
+      label: "Server AI_GATEWAY_API_KEY",
+      location: "BB server process environment",
+      state: hasServerEnv ? "found" : "missing",
+      found: hasServerEnv,
+      summary: hasServerEnv ? "Found" : "Not set",
+      detail: null,
+    });
+
+    const hostId = await primaryHostId();
+    if (hostId === null) {
+      checks.push(
+        {
+          id: "host-pi-auth",
+          label: "Pi auth file",
+          location: "~/.pi/agent/auth.json",
+          state: "skipped",
+          found: false,
+          summary: "No machine",
+          detail: "No primary machine is connected.",
+        },
+        {
+          id: "host-env",
+          label: "Host AI_GATEWAY_API_KEY",
+          location: "Primary machine environment",
+          state: "skipped",
+          found: false,
+          summary: "No machine",
+          detail: "No primary machine is connected.",
+        },
+      );
+    } else {
+      try {
+        const hostReport = await host.call(
+          "inspectCredentials",
+          {},
+          { hostId, signal, timeoutMs: HOST_STATUS_TIMEOUT_MS },
+        );
+        checks.push(
+          {
+            id: "host-pi-auth",
+            label: "Pi auth file",
+            ...hostReport.piAuth,
+          },
+          {
+            id: "host-env",
+            label: "Host AI_GATEWAY_API_KEY",
+            ...hostReport.envKey,
+          },
+        );
+      } catch (error) {
+        const detail =
+          error instanceof Error
+            ? sanitizeErrorMessage(error.message) ||
+              "Could not reach the primary machine."
+            : "Could not reach the primary machine.";
+        checks.push(
+          {
+            id: "host-pi-auth",
+            label: "Pi auth file",
+            location: "~/.pi/agent/auth.json",
+            state: "error",
+            found: false,
+            summary: "Unreachable",
+            detail,
+          },
+          {
+            id: "host-env",
+            label: "Host AI_GATEWAY_API_KEY",
+            location: "Primary machine environment",
+            state: "error",
+            found: false,
+            summary: "Unreachable",
+            detail,
+          },
+        );
+      }
+    }
+
+    let activeSourceId: CredentialsInspection["activeSourceId"] = null;
+    const resolvedChecks: CredentialCheck[] = checks.map((check) => {
+      const active = activeSourceId === null && check.found;
+      if (active) activeSourceId = check.id;
+      return { ...check, active };
+    });
+
+    return {
+      ready: activeSourceId !== null,
+      activeSourceId,
+      checks: resolvedChecks,
+    };
+  }
+
   bb.rpc.register(rpcContract, {
     getConfig: async () => readConfig(),
     setConfig: async (patch) => {
@@ -169,6 +308,8 @@ export default async function plugin(bb: BbPluginApi) {
         models: task === "text" ? catalog.text : catalog.transcription,
       };
     },
+    inspectCredentials: async (_input, context) =>
+      inspectCredentials(context.experimental_signal),
   });
 
   bb.experimental_aiServices.register({
