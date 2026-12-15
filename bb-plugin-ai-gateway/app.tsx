@@ -304,7 +304,7 @@ export function ModelsSettings() {
     void setConfigMutation.mutate(patch).catch((error: unknown) => {
       experimental_showErrorToast({
         error,
-        fallbackMessage: "Could not save AI Gateway model settings",
+        fallbackMessage: "Could not save Vercel AI Gateway model settings",
       });
     });
   };
@@ -314,7 +314,7 @@ export function ModelsSettings() {
       <SettingsList>
         {configQuery.error ? (
           <SettingsListMessage tone="error">
-            Could not load AI Gateway model settings.
+            Could not load Vercel AI Gateway model settings.
           </SettingsListMessage>
         ) : (
           <SettingsListMessage>Loading models…</SettingsListMessage>

@@ -1,6 +1,6 @@
-# AI Gateway
+# Vercel AI Gateway
 
-AI Gateway registers Vercel AI Gateway as a BB AI service for thread titles
+This plugin registers Vercel AI Gateway as a BB AI service for thread titles
 (branch names follow the title), commit messages, and voice input.
 
 ## Install
@@ -22,7 +22,7 @@ ahead of `provider-codex`).
 
 The plugin checks credential sources in order:
 
-1. **API key override** in **Settings → Installed plugins → AI Gateway**
+1. **API key override** in **Settings → Installed plugins → Vercel AI Gateway**
    (stored as a server-side secret with mode `0600`).
 2. BB's global `AI_GATEWAY_API_KEY` accessor when the running BB build provides
    `bb.experimental_resolveAiGatewayApiKey`.
@@ -39,7 +39,7 @@ results to `server.ts`.
 
 ## Settings
 
-Configure the plugin in **Settings → Installed plugins → AI Gateway**:
+Configure the plugin in **Settings → Installed plugins → Vercel AI Gateway**:
 
 - **API key override**: optional server-side Vercel AI Gateway API key.
 - **Text completions**: curated picker for thread titles and commit messages

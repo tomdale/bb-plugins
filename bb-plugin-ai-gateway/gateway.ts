@@ -36,7 +36,7 @@ const MAX_MODELS_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_ERROR_MESSAGE_CHARS = 240;
 
 export const MISSING_KEY_MESSAGE =
-  "No Vercel AI Gateway API key found. Add one in AI Gateway plugin settings, set AI_GATEWAY_API_KEY, or configure vercel-ai-gateway in Pi.";
+  "No Vercel AI Gateway API key found. Add one in Vercel AI Gateway plugin settings, set AI_GATEWAY_API_KEY, or configure vercel-ai-gateway in Pi.";
 
 const MIME_TYPE_ALIASES: Record<string, string> = {
   "audio/webm": "audio/webm",

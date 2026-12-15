@@ -8,7 +8,7 @@
     "bbPluginSdk": ">=0.6.5"
   },
   "bb": {
-    "name": "AI Gateway",
+    "name": "Vercel AI Gateway",
     "description": "Thread titles, commit messages, and voice input through Vercel AI Gateway.",
     "branding": {
       "icon": "./assets/icon.svg"

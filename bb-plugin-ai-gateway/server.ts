@@ -27,7 +27,7 @@ const HOST_STATUS_TIMEOUT_MS = 5_000;
 const CATALOG_CACHE_TTL_MS = 5 * 60 * 1000;
 
 const NO_PRIMARY_HOST_MESSAGE =
-  "Add an API key in AI Gateway plugin settings or connect a primary machine with Pi AI Gateway credentials.";
+  "Add an API key in Vercel AI Gateway plugin settings or connect a primary machine with Pi AI Gateway credentials.";
 
 type AiGatewayKeyScope = { scope: "global" };
 
