@@ -55,53 +55,48 @@ export const modelConfigSchema = z
 
 export type ModelConfig = z.infer<typeof modelConfigSchema>;
 
-export const DEFAULT_MODEL = "google/gemini-2.5-flash-lite";
-export const DEFAULT_TRANSCRIPTION_MODEL = "openai/gpt-4o-mini-transcribe";
-export const DEFAULT_REASONING_EFFORT: ReasoningEffort = "default";
+export const DEFAULT_MODEL = "anthropic/claude-haiku-5.5";
+export const DEFAULT_TRANSCRIPTION_MODEL = "openai/gpt-transcribe";
+export const DEFAULT_REASONING_EFFORT: ReasoningEffort = "none";
 
 export const RECOMMENDED_TEXT_MODELS: readonly ModelCatalogItem[] = [
   {
-    id: "google/gemini-2.5-flash-lite",
-    name: "Gemini 2.5 Flash Lite",
-    owner: "google",
-  },
-  {
-    id: "google/gemini-2.5-flash",
-    name: "Gemini 2.5 Flash",
-    owner: "google",
-  },
-  {
-    id: "openai/gpt-4.1-nano",
-    name: "GPT-4.1 nano",
-    owner: "openai",
-  },
-  {
-    id: "openai/gpt-4.1-mini",
-    name: "GPT-4.1 mini",
-    owner: "openai",
-  },
-  {
-    id: "anthropic/claude-haiku-4.5",
-    name: "Claude Haiku 4.5",
+    id: "anthropic/claude-haiku-5.5",
+    name: "Claude Haiku 5.5",
     owner: "anthropic",
+  },
+  {
+    id: "openai/gpt-6-luna",
+    name: "GPT-6 Luna",
+    owner: "openai",
+  },
+  {
+    id: "google/gemini-3.1-flash-lite",
+    name: "Gemini 3.1 Flash Lite",
+    owner: "google",
+  },
+  {
+    id: "google/gemini-3.5-flash-lite",
+    name: "Gemini 3.5 Flash Lite",
+    owner: "google",
   },
 ];
 
 export const RECOMMENDED_TRANSCRIPTION_MODELS: readonly ModelCatalogItem[] = [
   {
-    id: "openai/gpt-4o-mini-transcribe",
-    name: "GPT-4o mini Transcribe",
+    id: "openai/gpt-transcribe",
+    name: "GPT Transcribe",
     owner: "openai",
   },
   {
-    id: "openai/gpt-4o-transcribe",
-    name: "GPT-4o Transcribe",
-    owner: "openai",
+    id: "google/gemini-transcribe-1",
+    name: "Gemini Transcribe 1",
+    owner: "google",
   },
   {
-    id: "openai/whisper-1",
-    name: "Whisper",
-    owner: "openai",
+    id: "microsoft/mai-transcribe-2.5",
+    name: "MAI-Transcribe-2.5",
+    owner: "microsoft",
   },
   {
     id: "elevenlabs/scribe-v2",
@@ -109,8 +104,8 @@ export const RECOMMENDED_TRANSCRIPTION_MODELS: readonly ModelCatalogItem[] = [
     owner: "elevenlabs",
   },
   {
-    id: "assemblyai/universal-2",
-    name: "Universal-2",
+    id: "assemblyai/stt-3.7",
+    name: "STT-3.7",
     owner: "assemblyai",
   },
 ];
@@ -148,6 +143,7 @@ export function sanitizeStoredModelConfig(raw: unknown): ModelConfig {
 
 const STREAMING_ONLY_TRANSCRIPTION_PATTERN =
   /(?:^|[-/])(realtime|live|streaming)(?:$|[-/])/i;
+const STREAMING_ONLY_TRANSCRIPTION_IDS = new Set(["spacexai/grok-stt"]);
 
 interface RawGatewayModel {
   id?: unknown;
@@ -223,7 +219,12 @@ export function extractCompatibleCatalog(payload: unknown): {
         : [];
       if (tags.includes("websocket-realtime")) continue;
       // Streaming-only models reject HTTP /v4/ai/transcription-model calls.
-      if (STREAMING_ONLY_TRANSCRIPTION_PATTERN.test(id)) continue;
+      if (
+        STREAMING_ONLY_TRANSCRIPTION_PATTERN.test(id) ||
+        STREAMING_ONLY_TRANSCRIPTION_IDS.has(id.toLowerCase())
+      ) {
+        continue;
+      }
       transcriptionMap.set(id, item);
     }
   }

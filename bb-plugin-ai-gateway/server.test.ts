@@ -76,7 +76,7 @@ describe("ai-gateway plugin server", () => {
       expect(config).toEqual({
         textModel: "openai/gpt-4.1-mini",
         transcriptionModel: DEFAULT_TRANSCRIPTION_MODEL,
-        reasoningEffort: "default",
+        reasoningEffort: "none",
       });
     } finally {
       await harness.lifecycle.dispose();
@@ -116,16 +116,16 @@ describe("ai-gateway plugin server", () => {
         String(fetchSpy.mock.calls[0]![1]?.body),
       ) as Record<string, unknown>;
       expect(firstBody.model).toBe(DEFAULT_MODEL);
-      expect("reasoning_effort" in firstBody).toBe(false);
+      expect(firstBody.reasoning_effort).toBe("none");
 
       const updated = await harness.behavior.callRpc("setConfig", {
-        textModel: "openai/gpt-4.1-nano",
-        reasoningEffort: "none",
+        textModel: "openai/gpt-6-luna",
+        reasoningEffort: "default",
       });
       expect(updated).toEqual({
-        textModel: "openai/gpt-4.1-nano",
+        textModel: "openai/gpt-6-luna",
         transcriptionModel: DEFAULT_TRANSCRIPTION_MODEL,
-        reasoningEffort: "none",
+        reasoningEffort: "default",
       });
 
       fetchSpy.mockResolvedValueOnce(
@@ -144,8 +144,8 @@ describe("ai-gateway plugin server", () => {
       const secondBody = JSON.parse(
         String(fetchSpy.mock.calls[1]![1]?.body),
       ) as Record<string, unknown>;
-      expect(secondBody.model).toBe("openai/gpt-4.1-nano");
-      expect(secondBody.reasoning_effort).toBe("none");
+      expect(secondBody.model).toBe("openai/gpt-6-luna");
+      expect("reasoning_effort" in secondBody).toBe(false);
     } finally {
       await harness.lifecycle.dispose();
     }
@@ -169,7 +169,7 @@ describe("ai-gateway plugin server", () => {
           expect(input).toMatchObject({
             model: DEFAULT_MODEL,
             prompt: "Name this thread",
-            reasoningEffort: "default",
+            reasoningEffort: "none",
           });
           return { ok: true, text: "Host-resolved title" };
         }

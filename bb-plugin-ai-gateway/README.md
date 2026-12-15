@@ -43,14 +43,15 @@ Configure the plugin in **Settings → Installed plugins → AI Gateway**:
 
 - **API key override**: optional server-side Vercel AI Gateway API key.
 - **Text completions**: curated picker for thread titles and commit messages
-  (default `google/gemini-2.5-flash-lite`), plus **Other…** to search and choose
+  (default `anthropic/claude-haiku-5.5`), plus **Other…** to search and choose
   any compatible Vercel AI Gateway language model.
 - **Reasoning effort**: optional `reasoning_effort` for text completions
-  (`Provider default`, `None`, `Minimal`, or `Low`); `Provider default` omits
-  `reasoning_effort` from the request body.
+  (default `None`; options are `Provider default`, `None`, `Minimal`, or `Low`).
+  With `Provider default`, `gateway.ts` omits `reasoning_effort` from the
+  request body.
 - **Voice input**: curated picker for audio transcription (default
-  `openai/gpt-4o-mini-transcribe`), plus **Other…** to search and choose any
-  compatible Vercel AI Gateway transcription model.
+  `openai/gpt-transcribe`), plus **Other…** to search and choose any compatible
+  Vercel AI Gateway transcription model.
 
 Voice transcription accepts recordings up to 20 MiB and passes BB's vocabulary
 hint as `providerOptions.openai.prompt` when the transcription model starts with

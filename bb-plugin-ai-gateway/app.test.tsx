@@ -31,9 +31,9 @@ describe("ai-gateway settings UI", () => {
     expect(app.settingsSections[0]!.title).toBe("Models");
 
     let stored = {
-      textModel: "google/gemini-2.5-flash-lite",
-      transcriptionModel: "openai/gpt-4o-mini-transcribe",
-      reasoningEffort: "default" as const,
+      textModel: "anthropic/claude-haiku-5.5",
+      transcriptionModel: "openai/gpt-transcribe",
+      reasoningEffort: "none" as const,
     };
 
     const listModelsSpy = vi.fn(async (input: unknown) => {
@@ -42,9 +42,9 @@ describe("ai-gateway settings UI", () => {
         return {
           models: [
             {
-              id: "google/gemini-2.5-flash-lite",
-              name: "Gemini 2.5 Flash Lite",
-              owner: "google",
+              id: "anthropic/claude-haiku-5.5",
+              name: "Claude Haiku 5.5",
+              owner: "anthropic",
             },
             {
               id: "mistral/mistral-small-3.2",
@@ -57,8 +57,8 @@ describe("ai-gateway settings UI", () => {
       return {
         models: [
           {
-            id: "openai/gpt-4o-mini-transcribe",
-            name: "GPT-4o mini Transcribe",
+            id: "openai/gpt-transcribe",
+            name: "GPT Transcribe",
             owner: "openai",
           },
           {
@@ -93,10 +93,10 @@ describe("ai-gateway settings UI", () => {
       expect(
         slot.getByRole("combobox", { name: "Text completions model" })
           .textContent,
-      ).toContain("Gemini 2.5 Flash Lite");
+      ).toContain("Claude Haiku 5.5");
       expect(
         slot.getByRole("combobox", { name: "Voice input model" }).textContent,
-      ).toContain("GPT-4o mini Transcribe");
+      ).toContain("GPT Transcribe");
 
       // Open the Text completions picker and select Other…
       fireEvent.click(
@@ -111,7 +111,7 @@ describe("ai-gateway settings UI", () => {
       const search = slot.getByRole("textbox", { name: "Search models" });
       await within(listbox).findByText("Mistral Small 3.2");
       fireEvent.change(search, { target: { value: "mistral" } });
-      expect(within(listbox).queryByText("Gemini 2.5 Flash Lite")).toBeNull();
+      expect(within(listbox).queryByText("Claude Haiku 5.5")).toBeNull();
 
       fireEvent.click(
         within(listbox).getByRole("option", { name: /Mistral Small 3\.2/ }),

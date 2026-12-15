@@ -450,6 +450,13 @@ describe("extractCompatibleCatalog and fetchGatewayModelCatalog", () => {
           tags: ["websocket-transcription"],
         },
         {
+          id: "spacexai/grok-stt",
+          name: "Grok STT",
+          owned_by: "spacexai",
+          type: "transcription",
+          tags: ["websocket-transcription"],
+        },
+        {
           id: "openai/tts-1",
           name: "TTS 1",
           owned_by: "openai",
@@ -491,13 +498,13 @@ describe("extractCompatibleCatalog and fetchGatewayModelCatalog", () => {
   it("sanitizes stored model config field by field", () => {
     expect(
       sanitizeStoredModelConfig({
-        textModel: "anthropic/claude-haiku-4.5",
+        textModel: "openai/gpt-6-luna",
         transcriptionModel: 42,
         reasoningEffort: "low",
       }),
     ).toEqual({
-      textModel: "anthropic/claude-haiku-4.5",
-      transcriptionModel: "openai/gpt-4o-mini-transcribe",
+      textModel: "openai/gpt-6-luna",
+      transcriptionModel: "openai/gpt-transcribe",
       reasoningEffort: "low",
     });
   });
