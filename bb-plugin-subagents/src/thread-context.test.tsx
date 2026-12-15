@@ -21,6 +21,10 @@ afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup();
 });
 
+function cardRows(container: HTMLElement): HTMLButtonElement[] {
+  return Array.from(container.querySelectorAll<HTMLButtonElement>("button[data-thread-context-card-row]"));
+}
+
 it("registers a related context section and banner, with no legacy header action or Info section", () => {
   expect(item).toMatchObject({ id: "subagents", group: "1_related", order: 30, banner: { title: "Subagents" } });
   expect(app.tabs).toMatchObject([{ id: "subagents", availability: "action", icon: "Bot" }]);
@@ -62,11 +66,14 @@ it("hides the empty card, then lists working, queued and newest settled runs wit
   fireEvent.blur(openButton);
   expect(slot.getByRole("heading").textContent).toBe("Subagents9");
   expect(slot.getByRole("list").getAttribute("data-limit")).toBe("4");
-  const rows = slot.getAllByTestId("bb-thread-context-card-row");
+  const rows = cardRows(slot.container);
   expect(rows.map(row => row.textContent)).toEqual([
-    "Starting runStarting", "Wrapping runWrapping up", "Running run2m", "Deep run#1", "Shallow run#2",
-    "Timeout runTimed out", "Stopped runStopped", "Completed run2m", "Failed runFailed",
+    "Starting runStartingClaude Opus 4.6", "Wrapping runWrapping upClaude Opus 4.6", "Running run2mClaude Opus 4.6",
+    "Deep run#1Claude Opus 4.6", "Shallow run#2Claude Opus 4.6", "Timeout runTimed outClaude Opus 4.6",
+    "Stopped runStoppedClaude Opus 4.6", "Completed run2mClaude Opus 4.6", "Failed runFailedClaude Opus 4.6",
   ]);
+  expect(rows.every(row => row.querySelector('[data-provider-id="pi"]'))).toBe(true);
+  expect(slot.queryByText("High")).toBeNull();
   expect(rows.slice(0, 3).every(row => row.querySelector('[data-thread-status-glyph="runtime"][data-size="compact"]'))).toBe(true);
   expect(rows.slice(3).map(row => row.querySelector("span[data-icon]")?.getAttribute("data-icon"))).toEqual([
     "Clock", "Clock", "CircleX", "Square", "Check", "CircleX",
@@ -76,7 +83,94 @@ it("hides the empty card, then lists working, queued and newest settled runs wit
   runs = runs.filter(run => run.status === "completed");
   await slot.behavior.emitRealtime("changed", { threadId: thread.threadId });
   expect(slot.queryByText(/running ·/)).toBeNull();
-  expect(slot.getAllByTestId("bb-thread-context-card-row")).toHaveLength(1);
+  expect(cardRows(slot.container)).toHaveLength(1);
+});
+
+it("shows minimal harness icon and model name per row with catalog, brand-prefix, and missing-field fallbacks", async () => {
+  const now = Date.now();
+  const runs: Run[] = [
+    makeRun({
+      id: "pi-sol",
+      title: "Audit CSRF middleware",
+      providerId: "pi",
+      model: "vercel-ai-gateway/openai/gpt-6.1-sol",
+      reasoningLevel: "high",
+      createdAt: now - 60_000,
+    }),
+    makeRun({
+      id: "claude-code-opus",
+      title: "Check OAuth state",
+      providerId: "claude-code",
+      model: "claude-opus-4-6",
+      reasoningLevel: "medium",
+      createdAt: now - 120_000,
+    }),
+    makeRun({
+      id: "codex-default",
+      title: "Run cookie suite",
+      providerId: "codex",
+      model: null,
+      reasoningLevel: "low",
+      createdAt: now - 180_000,
+    }),
+    makeRun({
+      id: "legacy",
+      title: "Legacy run",
+      providerId: null,
+      model: null,
+      reasoningLevel: null,
+      createdAt: now - 240_000,
+    }),
+  ];
+  const slot = renderSlot({ component: Card }, thread, {
+    rpc: { list: () => ({ runs }) },
+    providers: {
+      providers: [
+        { id: "pi", displayName: "Pi" } as never,
+        { id: "claude-code", displayName: "Claude Code", strings: { brandPrefix: "Claude " } } as never,
+        { id: "codex", displayName: "Codex" } as never,
+      ],
+    },
+    sdk: {
+      system: {
+        executionOptions: async ({ providerId }: { providerId: string }) =>
+          providerId === "pi"
+            ? {
+                models: [{ id: "sol", model: "vercel-ai-gateway/openai/gpt-6.1-sol", displayName: "GPT-6.1 Sol" }],
+                selectedOnlyModels: [],
+              }
+            : { models: [], selectedOnlyModels: [] },
+      },
+    } as never,
+  });
+  cleanups.push(slot.lifecycle.unmount);
+
+  await slot.findByText("GPT-6.1 Sol");
+  const rows = cardRows(slot.container);
+  expect(rows).toHaveLength(4);
+
+  // Pi + catalog display name, no reasoning level
+  expect(rows[0]?.querySelector('[data-provider-id="pi"]')?.getAttribute("aria-label")).toBe("Pi");
+  expect(rows[0]?.textContent).toContain("GPT-6.1 Sol");
+
+  // Brand prefix stripped for Claude Code
+  expect(rows[1]?.querySelector('[data-provider-id="claude-code"]')?.getAttribute("aria-label")).toBe("Claude Code");
+  expect(rows[1]?.textContent).toContain("Opus 4.6");
+  expect(rows[1]?.textContent).not.toContain("Claude Opus 4.6");
+
+  // Provider-only fallback shows provider displayName without duplicating icon aria-label
+  expect(rows[2]?.querySelector('[data-provider-id="codex"]')?.getAttribute("aria-label")).toBeNull();
+  expect(rows[2]?.textContent).toContain("Codex");
+  expect(rows[2]?.textContent).not.toContain("Default model");
+
+  // Missing provider and model omits the execution line entirely
+  expect(rows[3]?.querySelector("[data-provider-id]")).toBeNull();
+  expect(rows[3]?.textContent).toBe("Legacy run4m");
+
+  // Reasoning levels stay out of the compact context card
+  expect(slot.queryByText("High")).toBeNull();
+  expect(slot.queryByText("Medium")).toBeNull();
+  expect(slot.queryByText("Low")).toBeNull();
 });
 
 it("opens the same parameterless tab for deep links and the list, and consumes each selection once", async () => {
@@ -93,7 +187,11 @@ it("opens the same parameterless tab for deep links and the list, and consumes e
     experimental_panel: { openTab: () => true },
   });
   cleanups.push(slot.lifecycle.unmount);
-  const [first, second] = await slot.findAllByTestId("bb-thread-context-card-row");
+  const [first, second] = await vi.waitFor(() => {
+    const rows = cardRows(slot.container);
+    expect(rows).toHaveLength(2);
+    return rows;
+  });
   fireEvent.click(first!);
   slot.lifecycle.rerender(<View panelOpen />);
   expect((await slot.findByTestId("bb-thread-chat")).getAttribute("data-thread-id")).toBe("worker-1");
@@ -112,8 +210,8 @@ it("opens the same parameterless tab for deep links and the list, and consumes e
 
 it("shows the banner only for active runs, wires disclosure refs, and opens an active run from details", async () => {
   let runs: Run[] = [];
-  const running = makeRun({ id: "active", title: "Active run", threadId: "active-worker" });
-  const queued = makeRun({ id: "queued", title: "Queued run", status: "queued", threadId: null });
+  const running = makeRun({ id: "active", title: "Active run", threadId: "active-worker", providerId: "codex", model: "gpt-5.4" });
+  const queued = makeRun({ id: "queued", title: "Queued run", status: "queued", threadId: null, providerId: "pi", model: "claude-haiku-4-5" });
   const done = makeRun({ id: "done", title: "Done run", status: "completed" });
   const toggleRef = vi.fn();
   const collapseRef = vi.fn();
@@ -161,10 +259,14 @@ it("shows the banner only for active runs, wires disclosure refs, and opens an a
   fireEvent.focus(collapse);
   expect((await slot.findByRole("tooltip")).textContent).toBe("Collapse subagents");
   fireEvent.blur(collapse);
-  expect(slot.getAllByTestId("bb-thread-context-card-row").map(row => row.textContent)).toEqual([
-    expect.stringContaining("Active run"), "Queued run#1",
+  const detailRows = cardRows(slot.container);
+  expect(detailRows.map(row => row.textContent)).toEqual([
+    expect.stringContaining("Active run"), "Queued run#1Claude Haiku 4.5",
   ]);
-  fireEvent.click(slot.getAllByTestId("bb-thread-context-card-row")[0]!);
+  expect(detailRows[0]?.querySelector('[data-provider-id="codex"]')).toBeTruthy();
+  expect(detailRows[0]?.textContent).toContain("GPT-5.4");
+  expect(detailRows[1]?.querySelector('[data-provider-id="pi"]')).toBeTruthy();
+  fireEvent.click(detailRows[0]!);
   expect(slot.getByTestId("bb-thread-chat").getAttribute("data-thread-id")).toBe("active-worker");
   fireEvent.click(slot.getByRole("button", { name: "Open Subagents" }));
   expect(slot.queryByTestId("bb-thread-chat")).toBeNull();
