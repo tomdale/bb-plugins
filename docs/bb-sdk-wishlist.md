@@ -8,6 +8,39 @@ Add an entry when an SDK limit shapes a design. Each entry states the observed
 BB and SDK versions, so later entries can be rechecked against newer releases.
 Set **Status** to _filed_ with a link once a request goes upstream.
 
+## Extend or replace BB's built-in thread search
+
+- **Status:** not filed
+- **Tested on:** BB 0.52.0 / Workstreams pins SDK 0.6.216 (host SDK 0.6.324)
+- **Use case:** Workstreams maintains summary embeddings for analyzed active
+  and archived threads and wants BB's built-in thread search (`Cmd+K`, the
+  sidebar **Search threads** item, and Quick Palette **Search threads…**) to
+  blend semantic matches with keyword hits, show workstream and pull request
+  context, and report spend-cap pauses without failing search
+- **Limit:** `thread.search` opens `CommandPaletteDialog` directly in
+  `ThreadSearchPaletteMode` (`app/dist/assets/CommandPaletteDialog-*.js`,
+  `ThreadSearchPaletteMode-*.js`), which merges client-side fuzzy title matches
+  with `GET /api/v1/threads/search` (SQLite FTS5 over `thread_search_segments`
+  in `server/dist/start-server.js`). BB exposes no server or client
+  search-provider hook for `/api/v1/threads/search` and no exclusive slot for
+  the quick palette or thread search. `app.commands.register` adds flat palette
+  items without drill-in search modes and drops default shortcuts that collide
+  with `Cmd+K`, while `bb.ui.registerMentionProvider` feeds only composer
+  `@`-mention search (`/api/v1/plugins/mentions/search`)
+- **Workaround:** Workstreams mounts its own hybrid thread search dialog through
+  `experimental_appOverlay`, places a **Search threads…** trigger at the top of
+  `WorkstreamsThreadList`, and registers `Workstreams: search threads` on
+  `Cmd+Alt+K` (`Ctrl+Alt+K`). Users who want `Cmd+K` to open hybrid search must
+  rebind the shortcut in Settings → Keyboard
+- **Possible API:** a thread-search provider hook (such as
+  `experimental_registerThreadSearchProvider`) that receives `{ query, scope, signal }`,
+  supports a provider-declared debounce (so remote embedding calls do not fire
+  on BB's 150 ms keystroke timer), and returns ranked
+  `{ threadId, score, excerpt, matchKind }` hits plus an optional degraded-mode
+  notice; or an exclusive `experimental_threadSearch` palette-mode slot so a
+  plugin rendering `experimental_threadList` can supply the `Cmd+K` search
+  surface directly
+
 ## Detach a native tool call without a user form
 
 - **Status:** not filed
