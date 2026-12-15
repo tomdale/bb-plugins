@@ -1395,3 +1395,24 @@ ProviderModelPickerValue, outputSchema?, maxTokens, signal })` returning text
   so the active count appears while expanded and hides when folded
 - **Possible API:** add `collapsedSummary?: ReactNode` to
   `ExperimentalInfoSectionProps`, rendered beside the heading while folded
+
+## Default-collapsed `experimental_InfoSection`
+
+- **Status:** not filed
+- **Tested on:** BB 0.52.0 / host SDK 0.6.321; Workstreams pins SDK 0.6.216
+- **Use case:** keep low-frequency or noisy sections (such as Workstreams'
+  `Workstreams debug` diagnostics in the Thread Context Card and Thread Info
+  tab) collapsed until the user expands them, while still letting BB persist
+  collapse state across threads and restarts
+- **Limit:** `ExperimentalInfoSectionProps` accepts `label`, `count`,
+  `accessory`, `trailing`, and `children`, with no `defaultCollapsed` or
+  `defaultOpen` option; BB always starts every `experimental_InfoSection`
+  open until the user folds it
+- **Workaround:** `bb-plugin-workstreams` renders its own collapsible section
+  button matching BB's `InfoSection` heading classes with `useState(false)`
+  in `src/app/debug/ThreadContextDebug.tsx`, which starts collapsed on mount
+  but does not integrate with BB's `threadContextCard.collapsedSections`
+  persistence
+- **Possible API:** add `defaultCollapsed?: boolean` (default `false`) to
+  `ExperimentalInfoSectionProps`, used only when the user has not yet stored
+  an explicit open/folded state for that section
