@@ -78,7 +78,23 @@ it("hides the empty card, then lists working, queued and newest settled runs wit
   expect(rows.slice(3).map(row => row.querySelector("span[data-icon]")?.getAttribute("data-icon"))).toEqual([
     "Clock", "Clock", "CircleX", "Square", "Check", "CircleX",
   ]);
-  expect(rows[0]?.getAttribute("title")).toBe("Starting run (Starting): Verified 12 of 14 mutating API routes.");
+  expect(rows[0]?.getAttribute("title")).toBeNull();
+  fireEvent.keyDown(document, { key: "Tab" });
+  fireEvent.focus(rows[0]!);
+  const startTip = await slot.findByRole("tooltip");
+  expect(startTip.textContent).toContain("Starting run");
+  expect(startTip.textContent).toContain("Verified 12 of 14 mutating API routes.");
+  expect(startTip.textContent).toContain("Claude Opus 4.6");
+  expect(startTip.textContent).toContain("High");
+  expect(startTip.textContent).toContain("Starting");
+  fireEvent.blur(rows[0]!);
+
+  fireEvent.keyDown(document, { key: "Tab" });
+  fireEvent.focus(rows[3]!);
+  const queuedTip = await slot.findByRole("tooltip");
+  expect(queuedTip.textContent).toContain("Deep run");
+  expect(queuedTip.textContent).toContain("Queued #1");
+  fireEvent.blur(rows[3]!);
 
   runs = runs.filter(run => run.status === "completed");
   await slot.behavior.emitRealtime("changed", { threadId: thread.threadId });
@@ -167,10 +183,64 @@ it("shows minimal harness icon and model name per row with catalog, brand-prefix
   expect(rows[3]?.querySelector("[data-provider-id]")).toBeNull();
   expect(rows[3]?.textContent).toBe("Legacy run4m");
 
-  // Reasoning levels stay out of the compact context card
+  // Reasoning levels stay out of the compact context card until hovered/focused
   expect(slot.queryByText("High")).toBeNull();
   expect(slot.queryByText("Medium")).toBeNull();
   expect(slot.queryByText("Low")).toBeNull();
+
+  // Hint tooltip reveals full title, status summary, model, and reasoning level
+  fireEvent.keyDown(document, { key: "Tab" });
+  fireEvent.focus(rows[0]!);
+  const solTip = await slot.findByRole("tooltip");
+  expect(solTip.textContent).toContain("Audit CSRF middleware");
+  expect(solTip.textContent).toContain("Verified 12 of 14 mutating API routes.");
+  expect(solTip.textContent).toContain("GPT-6.1 Sol");
+  expect(solTip.textContent).toContain("High");
+  expect(solTip.textContent).toContain("Running");
+  fireEvent.blur(rows[0]!);
+
+  fireEvent.keyDown(document, { key: "Tab" });
+  fireEvent.focus(rows[1]!);
+  const opusTip = await slot.findByRole("tooltip");
+  expect(opusTip.textContent).toContain("Opus 4.6");
+  expect(opusTip.textContent).toContain("Medium");
+  fireEvent.blur(rows[1]!);
+
+  fireEvent.keyDown(document, { key: "Tab" });
+  fireEvent.focus(rows[3]!);
+  const legacyTip = await slot.findByRole("tooltip");
+  expect(legacyTip.textContent).toContain("Legacy run");
+  expect(legacyTip.textContent).toContain("Verified 12 of 14 mutating API routes.");
+  expect(legacyTip.textContent).toContain("Running");
+  fireEvent.blur(rows[3]!);
+});
+
+it("omits a duplicate summary line in the row tooltip when summary falls back to the title", async () => {
+  const runs: Run[] = [
+    makeRun({
+      id: "empty-summary",
+      title: "Inspect lockfile",
+      statusSummary: "",
+      output: "",
+      error: null,
+      task: "",
+      reasoningLevel: "xhigh",
+    }),
+  ];
+  const slot = renderSlot({ component: Card }, thread, { rpc: { list: () => ({ runs }) } });
+  cleanups.push(slot.lifecycle.unmount);
+
+  const [row] = await vi.waitFor(() => {
+    const rows = cardRows(slot.container);
+    expect(rows).toHaveLength(1);
+    return rows;
+  });
+  fireEvent.keyDown(document, { key: "Tab" });
+  fireEvent.focus(row!);
+  const tip = await slot.findByRole("tooltip");
+  expect(tip.textContent?.match(/Inspect lockfile/g)).toHaveLength(1);
+  expect(tip.textContent).toContain("Extra High");
+  fireEvent.blur(row!);
 });
 
 it("opens the same parameterless tab for deep links and the list, and consumes each selection once", async () => {

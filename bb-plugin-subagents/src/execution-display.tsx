@@ -141,24 +141,32 @@ export function RunExecutionSummary({
 
 /**
  * Minimal harness icon + model name line for compact surfaces such as the
- * thread context card and narrow-pane banner details.
+ * thread context card and narrow-pane banner details. Pass `showReasoning`
+ * when rendering inside hover details to include the resolved reasoning level.
  */
 export function CompactRunExecution({
   run,
   providers,
   catalogLabels,
+  showReasoning = false,
+  modelClassName,
   className,
 }: {
   run: Run;
   providers: ProviderDirectory;
   catalogLabels: CatalogModelLabels;
+  showReasoning?: boolean;
+  modelClassName?: string;
   className?: string;
 }) {
   const providerId = run.providerId?.trim() || null;
   const rawModel = run.model?.trim() || null;
-  if (!providerId && !rawModel) return null;
-
   const provider = providerId ? providers.find(entry => entry.id === providerId) : undefined;
+  const reasoning = showReasoning
+    ? reasoningLevelLabel(run.reasoningLevel, provider?.reasoningLevels)
+    : null;
+  if (!providerId && !rawModel && !reasoning) return null;
+
   const providerName = provider?.displayName?.trim() || providerId;
   const model = rawModel
     ? resolveModelLabel(providerId, rawModel, provider?.strings?.brandPrefix, catalogLabels)
@@ -181,11 +189,16 @@ export function CompactRunExecution({
       ) : null}
       {model ? (
         <>
-          <span className="min-w-0 truncate">{model.base}</span>
+          <span className={cn("min-w-0 truncate", modelClassName)}>{model.base}</span>
           {model.tag ? <span className="shrink-0 text-subtle-foreground">{model.tag}</span> : null}
         </>
       ) : providerName ? (
-        <span className="min-w-0 truncate">{providerName}</span>
+        <span className={cn("min-w-0 truncate", modelClassName)}>{providerName}</span>
+      ) : null}
+      {reasoning ? (
+        <span className={cn("shrink-0 text-muted-foreground", (model || providerName) && "ml-0.5")}>
+          {reasoning}
+        </span>
       ) : null}
     </span>
   );

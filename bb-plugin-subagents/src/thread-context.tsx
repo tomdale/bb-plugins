@@ -18,12 +18,13 @@ import {
   type CatalogModelLabels,
   type ProviderDirectory,
 } from "./execution-display.tsx";
-import { Hint } from "./hint.tsx";
+import { Hint, HintGroup } from "./hint.tsx";
 import { useRuns } from "./hooks.ts";
 import { useOpenSubagents } from "./run-selection.ts";
 import {
   compareQueueOrder,
   queuePositions,
+  reasoningLevelLabel,
   relativeAge,
   runIsActive,
   runIsQueued,
@@ -67,20 +68,73 @@ function RunGlyph({ status }: { status: Run["status"] }) {
   return <Icon name={statusIcons[status]} className="size-3.5" aria-hidden />;
 }
 
+function RunRowTooltip({
+  run,
+  status,
+  providers,
+  catalogLabels,
+}: {
+  run: Run;
+  status: string;
+  providers: ProviderDirectory;
+  catalogLabels: CatalogModelLabels;
+}) {
+  const summary = summaryForRun(run);
+  const trimmedTitle = run.title.trim();
+  const showSummary =
+    Boolean(summary) && summary !== trimmedTitle && summary !== `${trimmedTitle}.`;
+  const provider = run.providerId
+    ? providers.find(entry => entry.id === run.providerId)
+    : undefined;
+  const reasoning = reasoningLevelLabel(run.reasoningLevel, provider?.reasoningLevels);
+  const hasExecution = Boolean(run.providerId?.trim() || run.model?.trim() || reasoning);
+  return (
+    <div className="flex max-w-64 flex-col gap-1.5 text-left">
+      <div className="text-xs leading-4 font-medium text-popover-foreground [text-wrap:balance]">
+        {run.title}
+      </div>
+      {showSummary ? (
+        <div className="text-[11px] leading-4 text-muted-foreground [text-wrap:pretty]">
+          {summary}
+        </div>
+      ) : null}
+      <div className="flex items-center justify-between gap-3 text-[11px] leading-3.5 text-muted-foreground">
+        {hasExecution ? (
+          <CompactRunExecution
+            run={run}
+            providers={providers}
+            catalogLabels={catalogLabels}
+            showReasoning
+            modelClassName="text-popover-foreground"
+            className="min-w-0"
+          />
+        ) : (
+          <span />
+        )}
+        <span className="shrink-0 tabular-nums">{status}</span>
+      </div>
+    </div>
+  );
+}
+
 function RunRow({
   run,
   position,
   providers,
   catalogLabels,
+  tooltipSide = "left",
   onClick,
 }: {
   run: Run;
   position?: number;
   providers: ProviderDirectory;
   catalogLabels: CatalogModelLabels;
+  tooltipSide?: "left" | "top";
   onClick(): void;
 }) {
   const status = runStatusLabel(run);
+  const tooltipStatus =
+    run.status === "queued" && position !== undefined ? `Queued #${position}` : status;
   const trailing = run.status === "queued" && position !== undefined
     ? `#${position}`
     : run.status === "running" || run.status === "completed"
@@ -89,39 +143,53 @@ function RunRow({
   const hasExecution = Boolean(run.providerId?.trim() || run.model?.trim());
   return (
     <li className="list-none">
-      <button
-        type="button"
-        data-thread-context-card-row=""
-        title={`${run.title} (${status}): ${summaryForRun(run)}`}
-        onClick={onClick}
-        className={cn(
-          "flex w-full min-w-0 cursor-pointer flex-col gap-0.5 rounded-md px-2 text-left transition-colors hover:bg-state-hover focus-visible:bg-state-hover focus-visible:outline-none",
-          hasExecution
-            ? "py-1 max-md:pointer-coarse:py-2"
-            : "min-h-6.5 justify-center py-1 max-md:pointer-coarse:min-h-9",
-        )}
-      >
-        <span className="flex w-full min-w-0 items-center gap-2 text-xs leading-4 text-foreground">
-          <span className="flex size-3.5 shrink-0 items-center justify-center text-muted-foreground max-md:pointer-coarse:size-4 [&>*]:max-h-full [&>*]:max-w-full">
-            <RunGlyph status={run.status} />
-          </span>
-          <span className="min-w-0 flex-1 truncate">{run.title}</span>
-          <span
-            data-thread-context-card-row-trailing=""
-            className="ml-auto flex shrink-0 items-center gap-1 text-xs leading-4 tabular-nums text-muted-foreground"
-          >
-            {trailing}
-          </span>
-        </span>
-        {hasExecution ? (
-          <CompactRunExecution
+      <Hint
+        label={(
+          <RunRowTooltip
             run={run}
+            status={tooltipStatus}
             providers={providers}
             catalogLabels={catalogLabels}
-            className="pl-[22px] max-md:pointer-coarse:pl-6"
           />
-        ) : null}
-      </button>
+        )}
+        side={tooltipSide}
+        align={tooltipSide === "left" ? "start" : "center"}
+        sideOffset={tooltipSide === "left" ? 8 : 6}
+        className="px-2.5 py-2"
+      >
+        <button
+          type="button"
+          data-thread-context-card-row=""
+          onClick={onClick}
+          className={cn(
+            "flex w-full min-w-0 cursor-pointer flex-col gap-0.5 rounded-md px-2 text-left transition-colors hover:bg-state-hover focus-visible:bg-state-hover focus-visible:outline-none",
+            hasExecution
+              ? "py-1 max-md:pointer-coarse:py-2"
+              : "min-h-6.5 justify-center py-1 max-md:pointer-coarse:min-h-9",
+          )}
+        >
+          <span className="flex w-full min-w-0 items-center gap-2 text-xs leading-4 text-foreground">
+            <span className="flex size-3.5 shrink-0 items-center justify-center text-muted-foreground max-md:pointer-coarse:size-4 [&>*]:max-h-full [&>*]:max-w-full">
+              <RunGlyph status={run.status} />
+            </span>
+            <span className="min-w-0 flex-1 truncate">{run.title}</span>
+            <span
+              data-thread-context-card-row-trailing=""
+              className="ml-auto flex shrink-0 items-center gap-1 text-xs leading-4 tabular-nums text-muted-foreground"
+            >
+              {trailing}
+            </span>
+          </span>
+          {hasExecution ? (
+            <CompactRunExecution
+              run={run}
+              providers={providers}
+              catalogLabels={catalogLabels}
+              className="pl-[22px] max-md:pointer-coarse:pl-6"
+            />
+          ) : null}
+        </button>
+      </Hint>
     </li>
   );
 }
@@ -156,20 +224,23 @@ export function SubagentsCardSection({ threadId, environment }: ExperimentalThre
         </Hint>
       )}
     >
-      <InfoList
-        items={orderedRuns}
-        getKey={run => run.id}
-        limit={4}
-        renderItem={run => (
-          <RunRow
-            run={run}
-            position={run.queuePosition ?? positions.get(run.id)}
-            providers={providers}
-            catalogLabels={catalogLabels}
-            onClick={() => open(run.id)}
-          />
-        )}
-      />
+      <HintGroup>
+        <InfoList
+          items={orderedRuns}
+          getKey={run => run.id}
+          limit={4}
+          renderItem={run => (
+            <RunRow
+              run={run}
+              position={run.queuePosition ?? positions.get(run.id)}
+              providers={providers}
+              catalogLabels={catalogLabels}
+              tooltipSide="left"
+              onClick={() => open(run.id)}
+            />
+          )}
+        />
+      </HintGroup>
     </InfoSection>
   );
 }
@@ -234,18 +305,21 @@ function ActiveRuns({
           </Button>
         </Hint>
       </div>
-      <ul className="max-h-40 overflow-y-auto" aria-label="Active subagents">
-        {activeRuns.map(run => (
-          <RunRow
-            key={run.id}
-            run={run}
-            position={run.queuePosition ?? positions.get(run.id)}
-            providers={providers}
-            catalogLabels={catalogLabels}
-            onClick={() => open(run.id)}
-          />
-        ))}
-      </ul>
+      <HintGroup>
+        <ul className="max-h-40 overflow-y-auto" aria-label="Active subagents">
+          {activeRuns.map(run => (
+            <RunRow
+              key={run.id}
+              run={run}
+              position={run.queuePosition ?? positions.get(run.id)}
+              providers={providers}
+              catalogLabels={catalogLabels}
+              tooltipSide="top"
+              onClick={() => open(run.id)}
+            />
+          ))}
+        </ul>
+      </HintGroup>
     </div>
   );
 }
