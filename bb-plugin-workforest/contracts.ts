@@ -119,10 +119,94 @@ export const sourceSchema = z.object({
   description: z.string().optional(),
 });
 export type WorkforestSource = z.infer<typeof sourceSchema>;
+export const reviewWorktreeSchema = z.object({
+  selector: z.string().min(1).max(200),
+  owner: z.string().min(1).max(200),
+  repo: z.string().min(1).max(200),
+  prNumber: z.number().int().positive(),
+  path: absolutePath,
+  branch: z.string().nullable(),
+  createdAtMs: z.number(),
+});
+export type ReviewWorktree = z.infer<typeof reviewWorktreeSchema>;
+export const deleteReviewResultSchema = z.object({
+  status: z.enum(["deleted", "dry-run", "already-removed"]),
+  selector: z.string().min(1).max(200),
+  path: absolutePath,
+});
+export type DeleteReviewResult = z.infer<typeof deleteReviewResultSchema>;
+export const cleanupSettingsSchema = z.object({
+  autoCleanupReviewsOnArchive: z.boolean(),
+  archiveGraceMinutes: z.number().int().min(0).max(10080),
+  reviewOrphanSweepMode: z.enum(["off", "preview", "auto"]),
+  reviewOrphanMinAgeDays: z.number().int().min(0).max(365),
+});
+export type CleanupSettings = z.infer<typeof cleanupSettingsSchema>;
+export const cleanupQueueItemSchema = z.object({
+  hostId: id,
+  path: absolutePath,
+  kind: z.enum(["review"]),
+  selector: z.string().min(1).max(200),
+  source: z.string().min(1).max(80),
+  dueAt: z.number(),
+  attempts: z.number().int().nonnegative(),
+  lastError: z.string().nullable(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+export type CleanupQueueItem = z.infer<typeof cleanupQueueItemSchema>;
+export const cleanupHistoryItemSchema = z.object({
+  id: z.number().int().positive(),
+  hostId: id,
+  path: absolutePath,
+  kind: z.enum(["review"]),
+  selector: z.string().min(1).max(200),
+  outcome: z.string().min(1).max(80),
+  detail: z.string().nullable(),
+  finishedAt: z.number(),
+});
+export type CleanupHistoryItem = z.infer<typeof cleanupHistoryItemSchema>;
+export const cleanupReviewStatusSchema = reviewWorktreeSchema.extend({
+  inUse: z.boolean(),
+  queuedDueAt: z.number().nullable(),
+});
+export const cleanupStatusSchema = z.object({
+  hostId: id,
+  settings: cleanupSettingsSchema,
+  reviews: z.array(cleanupReviewStatusSchema),
+  queue: z.array(cleanupQueueItemSchema),
+  history: z.array(cleanupHistoryItemSchema),
+});
+export type CleanupStatus = z.infer<typeof cleanupStatusSchema>;
+export const cleanupRunResultSchema = z.object({
+  hostId: id,
+  dryRun: z.boolean(),
+  deleted: z.array(
+    z.object({ selector: z.string(), path: absolutePath, source: z.string() }),
+  ),
+  skippedInUse: z.array(z.object({ selector: z.string(), path: absolutePath })),
+  alreadyRemoved: z.array(
+    z.object({ selector: z.string(), path: absolutePath }),
+  ),
+  errors: z.array(
+    z.object({ selector: z.string(), path: absolutePath, error: z.string() }),
+  ),
+});
+export type CleanupRunResult = z.infer<typeof cleanupRunResultSchema>;
 export const hostContract = defineRpcContract({
   sources: { input: z.null(), output: z.array(sourceSchema) },
   ensureSource: { input: z.object({ sourceId: id }), output: sourceSchema },
   inventory: { input: z.null(), output: inventorySchema },
+  reviews: { input: z.null(), output: z.array(reviewWorktreeSchema) },
+  deleteReview: {
+    input: z
+      .object({
+        path: absolutePath,
+        dryRun: z.boolean().optional(),
+      })
+      .strict(),
+    output: deleteReviewResultSchema,
+  },
   createEnvironment: {
     input: z
       .object({
@@ -190,6 +274,21 @@ export const rpcContract = defineRpcContract({
   },
   jobs: { input: z.object({ hostId: id }), output: z.array(jobSchema) },
   preview: { input: targetSchema, output: previewSchema },
+  cleanupStatus: {
+    input: z.object({ hostId: id }).strict(),
+    output: cleanupStatusSchema,
+  },
+  runCleanup: {
+    input: z
+      .object({
+        hostId: id,
+        dryRun: z.boolean().optional(),
+        includeOrphans: z.boolean().optional(),
+        allUnused: z.boolean().optional(),
+      })
+      .strict(),
+    output: cleanupRunResultSchema,
+  },
   context: {
     input: z.object({ threadId: id }),
     output: z

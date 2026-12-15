@@ -2,15 +2,18 @@ import { posix } from "node:path";
 import { z } from "zod";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
+  cleanupSettingsSchema,
   hostContract,
   rpcContract,
   targetSchema,
+  type CleanupSettings,
   type Detail,
   type Entry,
   type WorkforestSource,
 } from "./contracts.js";
 import { isWithin, resolveCheckout } from "./workforest.js";
 import { registerCoordination } from "./coordination.js";
+import { registerCleanup, type CleanupOptions } from "./cleanup.js";
 
 import { WORKFOREST_ENVIRONMENT_PROVIDER_ID } from "./provider-id.js";
 export { WORKFOREST_ENVIRONMENT_PROVIDER_ID } from "./provider-id.js";
@@ -60,9 +63,65 @@ export function workforestNameFromTitle(title: string | null | undefined) {
   return name || "work";
 }
 
-export default function plugin(bb: BbPluginApi) {
+export default function plugin(bb: BbPluginApi, options?: CleanupOptions) {
   const host = bb.hosts.experimental_client({ contract: hostContract });
+  const settings = bb.settings.define({
+    autoCleanupReviewsOnArchive: {
+      type: "boolean",
+      label: "Clean up PR review worktrees after threads archive",
+      default: true,
+    },
+    archiveGraceMinutes: {
+      type: "number",
+      label: "Minutes to wait after archiving before removing review worktrees",
+      default: 15,
+      experimental_schema: z.number().int().min(0).max(10080),
+    },
+    reviewOrphanSweepMode: {
+      type: "select",
+      label: "Periodic sweep for unreferenced PR review worktrees",
+      options: ["off", "preview", "auto"],
+      default: "preview",
+    },
+    reviewOrphanMinAgeDays: {
+      type: "number",
+      label: "Minimum age in days for orphan review worktree sweep",
+      default: 7,
+      experimental_schema: z.number().int().min(0).max(365),
+    },
+  });
+  async function readCleanupSettings(): Promise<CleanupSettings> {
+    const raw = await settings.get();
+    const mode =
+      raw.reviewOrphanSweepMode === "off" ||
+      raw.reviewOrphanSweepMode === "preview" ||
+      raw.reviewOrphanSweepMode === "auto"
+        ? raw.reviewOrphanSweepMode
+        : "preview";
+    return cleanupSettingsSchema.parse({
+      autoCleanupReviewsOnArchive:
+        typeof raw.autoCleanupReviewsOnArchive === "boolean"
+          ? raw.autoCleanupReviewsOnArchive
+          : true,
+      archiveGraceMinutes:
+        typeof raw.archiveGraceMinutes === "number" &&
+        Number.isInteger(raw.archiveGraceMinutes) &&
+        raw.archiveGraceMinutes >= 0 &&
+        raw.archiveGraceMinutes <= 10080
+          ? raw.archiveGraceMinutes
+          : 15,
+      reviewOrphanSweepMode: mode,
+      reviewOrphanMinAgeDays:
+        typeof raw.reviewOrphanMinAgeDays === "number" &&
+        Number.isInteger(raw.reviewOrphanMinAgeDays) &&
+        raw.reviewOrphanMinAgeDays >= 0 &&
+        raw.reviewOrphanMinAgeDays <= 365
+          ? raw.reviewOrphanMinAgeDays
+          : 7,
+    });
+  }
   const coordination = registerCoordination(bb);
+  const cleanup = registerCleanup(bb, host, readCleanupSettings, options);
   const sourceProjects = new Map<string, Promise<{ projectId: string }>>();
   async function sourceProject(hostId: string, sourceId: string) {
     const key = JSON.stringify([hostId, sourceId]);
@@ -314,6 +373,9 @@ export default function plugin(bb: BbPluginApi) {
     jobs: ({ hostId }) => host.call("jobs", null, { hostId }),
     preview: ({ hostId, selector }) =>
       host.call("preview", { selector }, { hostId }),
+    cleanupStatus: ({ hostId }) => cleanup.status(hostId),
+    runCleanup: ({ hostId, dryRun, includeOrphans, allUnused }) =>
+      cleanup.runForHost(hostId, { dryRun, includeOrphans, allUnused }),
     start: async ({ hostId, operation }) => {
       const result = await host.call("start", operation, { hostId });
       inventoryCache.delete(hostId);
@@ -377,9 +439,52 @@ export default function plugin(bb: BbPluginApi) {
         summary: "Inspect checkout status",
         usage: "bb workforest status <host-id> <group/name>",
       },
+      {
+        name: "cleanup",
+        summary: "Inspect or run safe Workforest review worktree cleanup",
+        usage:
+          "bb workforest cleanup status <host-id> | run <host-id> [--dry-run] [--include-orphans] [--all-unused]",
+      },
     ],
     async run(argv) {
-      const [command, hostId, selector, ...extra] = argv;
+      const [command, ...rest] = argv;
+      if (command === "cleanup") {
+        const [subcommand, hostId, ...flags] = rest;
+        const usage =
+          "Usage: bb workforest cleanup status <host-id> | run <host-id> [--dry-run] [--include-orphans] [--all-unused]";
+        if (
+          !hostId ||
+          (subcommand !== "status" && subcommand !== "run") ||
+          (subcommand === "status" && flags.length > 0)
+        ) {
+          return { exitCode: 1, stderr: usage };
+        }
+        const allowedFlags = new Set([
+          "--dry-run",
+          "--include-orphans",
+          "--all-unused",
+        ]);
+        if (flags.some((flag) => !allowedFlags.has(flag))) {
+          return { exitCode: 1, stderr: usage };
+        }
+        try {
+          const result =
+            subcommand === "status"
+              ? await cleanup.status(hostId)
+              : await cleanup.runForHost(hostId, {
+                  dryRun: flags.includes("--dry-run"),
+                  includeOrphans: flags.includes("--include-orphans"),
+                  allUnused: flags.includes("--all-unused"),
+                });
+          return { exitCode: 0, stdout: JSON.stringify(result, null, 2) };
+        } catch (error) {
+          return {
+            exitCode: 1,
+            stderr: error instanceof Error ? error.message : String(error),
+          };
+        }
+      }
+      const [hostId, selector, ...extra] = rest;
       if (
         !hostId ||
         extra.length ||
@@ -389,7 +494,7 @@ export default function plugin(bb: BbPluginApi) {
         return {
           exitCode: 1,
           stderr:
-            "Usage: bb workforest list <host-id> | status <host-id> <group/name>",
+            "Usage: bb workforest list <host-id> | status <host-id> <group/name> | cleanup status|run <host-id>",
         };
       try {
         const result =

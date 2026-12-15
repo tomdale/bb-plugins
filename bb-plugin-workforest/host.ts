@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { mkdir } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, realpath, stat } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { hostContract, type Job, type WorkforestSource } from "./contracts.js";
+import { discoverReviewWorktrees } from "./reviews.js";
 import {
   buildOperation,
   createWorkforest,
+  isWithin,
   parseEnvelope,
   runCommand,
 } from "./workforest.js";
@@ -15,24 +17,54 @@ const jobs = new Map<string, Job>();
 let running: Promise<void> | null = null;
 let controller: AbortController | null = null;
 let taskRunning = false;
+let cleanupRunning = false;
 let sourceCatalog: { expires: number; items: WorkforestSource[] } | undefined;
-async function sources(signal: AbortSignal): Promise<WorkforestSource[]> {
-  if (sourceCatalog && sourceCatalog.expires > Date.now())
-    return sourceCatalog.items;
-  const [configText, templates, cacheText] = await Promise.all([
-    runCommand(["config", "show", "--json"], { signal }),
-    createWorkforest(signal).templates(),
-    runCommand(["cache", "list", "--json"], { signal }),
-  ]);
+let directoryCache:
+  | {
+      expires: number;
+      dirs: { repos: string; workspaces: string; reviews: string | null };
+    }
+  | undefined;
+
+async function resolvedDirectories(signal: AbortSignal) {
+  if (directoryCache && directoryCache.expires > Date.now())
+    return directoryCache.dirs;
+  const configText = await runCommand(["config", "show", "--json"], { signal });
   const config = parseEnvelope(
     configText,
     z.object({
       resolvedDirectories: z.object({
         repos: z.string().startsWith("/"),
         workspaces: z.string().startsWith("/"),
+        reviews: z.string().startsWith("/").optional(),
       }),
     }),
   );
+  const dirs = {
+    repos: config.resolvedDirectories.repos,
+    workspaces: config.resolvedDirectories.workspaces,
+    reviews: config.resolvedDirectories.reviews ?? null,
+  };
+  directoryCache = { expires: Date.now() + 30000, dirs };
+  return dirs;
+}
+
+async function canonicalPath(path: string): Promise<string> {
+  try {
+    return await realpath(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+async function sources(signal: AbortSignal): Promise<WorkforestSource[]> {
+  if (sourceCatalog && sourceCatalog.expires > Date.now())
+    return sourceCatalog.items;
+  const [dirs, templates, cacheText] = await Promise.all([
+    resolvedDirectories(signal),
+    createWorkforest(signal).templates(),
+    runCommand(["cache", "list", "--json"], { signal }),
+  ]);
   const cache = parseEnvelope(
     cacheText,
     z.array(
@@ -48,7 +80,7 @@ async function sources(signal: AbortSignal): Promise<WorkforestSource[]> {
       kind: "template" as const,
       name: template.id,
       source: `@${template.id}`,
-      path: join(config.resolvedDirectories.workspaces, template.id),
+      path: join(dirs.workspaces, template.id),
       description: template.config.description,
     })),
     ...cache.map((repo) => ({
@@ -56,7 +88,7 @@ async function sources(signal: AbortSignal): Promise<WorkforestSource[]> {
       kind: "repository" as const,
       name: repo.name,
       source: repo.slug,
-      path: join(config.resolvedDirectories.repos, repo.name),
+      path: join(dirs.repos, repo.name),
     })),
   ];
   sourceCatalog = { expires: Date.now() + 30000, items };
@@ -76,6 +108,75 @@ export default experimental_defineHostEntry({
       return source;
     },
     inventory: (_, context) => createWorkforest(context.signal).inventory(),
+    reviews: async (_, context) => {
+      const dirs = await resolvedDirectories(context.signal);
+      if (!dirs.reviews) return [];
+      return discoverReviewWorktrees(dirs.reviews);
+    },
+    deleteReview: async ({ path, dryRun }, context) => {
+      if (running || taskRunning || cleanupRunning)
+        throw new Error(
+          "Another Workforest operation is running on this machine.",
+        );
+      cleanupRunning = true;
+      try {
+        const dirs = await resolvedDirectories(context.signal);
+        if (!dirs.reviews)
+          throw new Error("Workforest reviews directory is not configured.");
+        const list = await discoverReviewWorktrees(dirs.reviews);
+        const requested = resolve(path);
+        const requestedCanonical = await canonicalPath(requested);
+        let matched =
+          list.find((item) => resolve(item.path) === requested) ?? null;
+        if (!matched) {
+          for (const item of list) {
+            if ((await canonicalPath(item.path)) === requestedCanonical) {
+              matched = item;
+              break;
+            }
+          }
+        }
+        if (!matched) {
+          const reviewsRoot = resolve(dirs.reviews);
+          if (requested !== reviewsRoot && isWithin(requested, reviewsRoot)) {
+            try {
+              await stat(requested);
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+                return {
+                  status: "already-removed" as const,
+                  selector: requested,
+                  path: requested,
+                };
+              }
+            }
+          }
+          throw new Error("Path is not an active Workforest review worktree.");
+        }
+        const args = dryRun
+          ? ["delete", "--dry-run", "--json"]
+          : ["delete", "--json"];
+        const output = await runCommand(args, {
+          cwd: matched.path,
+          signal: context.signal,
+          timeoutMs: 5 * 60 * 1000,
+        });
+        parseEnvelope(
+          output,
+          z.object({
+            type: z.literal("review-worktree"),
+            path: z.string().startsWith("/"),
+          }),
+        );
+        return {
+          status: dryRun ? ("dry-run" as const) : ("deleted" as const),
+          selector: matched.selector,
+          path: matched.path,
+        };
+      } finally {
+        cleanupRunning = false;
+      }
+    },
     createEnvironment: async ({ name, source }, context) => {
       const output = await runCommand(["new", name, source, "--json"], {
         signal: context.signal,
@@ -92,7 +193,7 @@ export default experimental_defineHostEntry({
       return { path: result.targetPath, selector: result.selector };
     },
     createTask: async ({ selector, repository, name, setup }, context) => {
-      if (running || taskRunning)
+      if (running || taskRunning || cleanupRunning)
         throw new Error(
           "Another Workforest operation is running on this machine.",
         );
@@ -131,7 +232,7 @@ export default experimental_defineHostEntry({
       createWorkforest(context.signal).preview(selector),
     jobs: () => [...jobs.values()].reverse(),
     start: (operation, context) => {
-      if (running || taskRunning)
+      if (running || taskRunning || cleanupRunning)
         throw new Error(
           "Another Workforest operation is running on this machine. Wait for it to finish.",
         );
