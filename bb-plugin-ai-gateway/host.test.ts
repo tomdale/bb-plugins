@@ -1,0 +1,123 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import hostEntry from "./host.js";
+
+describe("host entry", () => {
+  const originalPiDir = process.env.PI_CODING_AGENT_DIR;
+  const originalEnvKey = process.env.AI_GATEWAY_API_KEY;
+  let tempDir: string | null = null;
+
+  afterEach(async () => {
+    if (originalPiDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = originalPiDir;
+    if (originalEnvKey === undefined) delete process.env.AI_GATEWAY_API_KEY;
+    else process.env.AI_GATEWAY_API_KEY = originalEnvKey;
+    if (tempDir !== null) {
+      await rm(tempDir, { recursive: true, force: true });
+      tempDir = null;
+    }
+  });
+
+  it("reports not ready when no Pi auth file or env key exists", async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "bb-ai-gateway-host-"));
+    process.env.PI_CODING_AGENT_DIR = tempDir;
+    delete process.env.AI_GATEWAY_API_KEY;
+
+    const harness = experimental_createHostEntryHarness(hostEntry);
+    try {
+      const status = await harness.experimental_call("status", {});
+      expect(status.ready).toBe(false);
+      if (!status.ready) {
+        expect(status.message).toContain("No Vercel AI Gateway API key found");
+      }
+
+      const completion = await harness.experimental_call("complete", {
+        model: "google/gemini-2.5-flash-lite",
+        prompt: "Name this thread",
+        reasoningEffort: "default",
+        timeoutMs: 5_000,
+      });
+      expect(completion.ok).toBe(false);
+    } finally {
+      await harness.experimental_dispose();
+    }
+  });
+
+  it("reports ready and completes using Pi auth.json without exposing the key", async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "bb-ai-gateway-host-"));
+    process.env.PI_CODING_AGENT_DIR = tempDir;
+    delete process.env.AI_GATEWAY_API_KEY;
+    await writeFile(
+      join(tempDir, "auth.json"),
+      JSON.stringify({
+        "vercel-ai-gateway": { type: "api_key", key: "vck_host_secret" },
+      }),
+      "utf8",
+    );
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: "Configure AI Gateway service" } }],
+        }),
+        { status: 200 },
+      ),
+    );
+
+    const harness = experimental_createHostEntryHarness(hostEntry);
+    try {
+      expect(await harness.experimental_call("status", {})).toEqual({
+        ready: true,
+      });
+
+      const completion = await harness.experimental_call("complete", {
+        model: "google/gemini-2.5-flash-lite",
+        prompt: "Name this thread",
+        reasoningEffort: "none",
+        timeoutMs: 5_000,
+      });
+      expect(completion).toEqual({
+        ok: true,
+        text: "Configure AI Gateway service",
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      await harness.experimental_dispose();
+    }
+  });
+
+  it("redacts the host API key when an upstream error echoes it", async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "bb-ai-gateway-host-"));
+    process.env.PI_CODING_AGENT_DIR = tempDir;
+    process.env.AI_GATEWAY_API_KEY = "vck_leaked_key";
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          error: { message: "Unauthorized token vck_leaked_key" },
+        }),
+        { status: 401 },
+      ),
+    );
+
+    const harness = experimental_createHostEntryHarness(hostEntry);
+    try {
+      const completion = await harness.experimental_call("complete", {
+        model: "google/gemini-2.5-flash-lite",
+        prompt: "Name this thread",
+        reasoningEffort: "default",
+        timeoutMs: 5_000,
+      });
+      expect(completion.ok).toBe(false);
+      if (!completion.ok) {
+        expect(completion.message).not.toContain("vck_leaked_key");
+        expect(completion.message).toContain("[redacted]");
+      }
+    } finally {
+      await harness.experimental_dispose();
+    }
+  });
+});

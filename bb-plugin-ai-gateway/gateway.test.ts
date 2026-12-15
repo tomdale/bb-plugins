@@ -1,0 +1,274 @@
+import { describe, expect, it, vi } from "vitest";
+import { gatewayModelIdSchema } from "./contract.js";
+import {
+  AI_GATEWAY_CHAT_URL,
+  completeWithGateway,
+  extractCompletionText,
+  extractGatewayError,
+  resolveHostGatewayKey,
+  resolvePiAuthPath,
+  sanitizeErrorMessage,
+} from "./gateway.js";
+
+describe("gatewayModelIdSchema", () => {
+  it("accepts provider/model IDs and trims whitespace", () => {
+    expect(gatewayModelIdSchema.parse(" google/gemini-2.5-flash-lite ")).toBe(
+      "google/gemini-2.5-flash-lite",
+    );
+    expect(gatewayModelIdSchema.parse("anthropic/claude-haiku-4.5")).toBe(
+      "anthropic/claude-haiku-4.5",
+    );
+    expect(gatewayModelIdSchema.parse("openai/gpt-4.1-nano:free")).toBe(
+      "openai/gpt-4.1-nano:free",
+    );
+  });
+
+  it("rejects empty or non-namespaced model IDs", () => {
+    expect(gatewayModelIdSchema.safeParse("").success).toBe(false);
+    expect(gatewayModelIdSchema.safeParse("   ").success).toBe(false);
+    expect(gatewayModelIdSchema.safeParse("gpt-4.1-nano").success).toBe(false);
+    expect(gatewayModelIdSchema.safeParse("/model").success).toBe(false);
+    expect(gatewayModelIdSchema.safeParse("provider/").success).toBe(false);
+    expect(gatewayModelIdSchema.safeParse("provider/model with spaces").success).toBe(
+      false,
+    );
+  });
+});
+
+describe("sanitizeErrorMessage and extractGatewayError", () => {
+  it("redacts API keys, bearer tokens, and control characters", () => {
+    const key = "vck_secret_token_12345";
+    const result = sanitizeErrorMessage(
+      `Upstream failed for ${key} with\n\tBearer tok_abc_999`,
+      key,
+    );
+    expect(result).toBe("Upstream failed for [redacted] with Bearer [redacted]");
+    expect(result).not.toContain(key);
+    expect(result).not.toContain("tok_abc_999");
+  });
+
+  it("extracts nested error.message and string error fields", () => {
+    expect(
+      extractGatewayError(
+        JSON.stringify({ error: { message: "Rate limit exceeded for key_123" } }),
+        "key_123",
+      ),
+    ).toBe("Rate limit exceeded for [redacted]");
+    expect(
+      extractGatewayError(JSON.stringify({ error: "Invalid model" }), "key_123"),
+    ).toBe("Invalid model");
+    expect(extractGatewayError("not json", "key_123")).toBeUndefined();
+  });
+});
+
+describe("extractCompletionText", () => {
+  it("extracts string content and trims surrounding whitespace", () => {
+    expect(
+      extractCompletionText({
+        choices: [{ message: { content: "  Fix build script  \n" } }],
+      }),
+    ).toBe("Fix build script");
+  });
+
+  it("extracts concatenated text parts when content is an array", () => {
+    expect(
+      extractCompletionText({
+        choices: [
+          {
+            message: {
+              content: [
+                { type: "reasoning", text: "ignored" },
+                { type: "text", text: "Add " },
+                { type: "text", text: "AI Gateway plugin" },
+              ],
+            },
+          },
+        ],
+      }),
+    ).toBe("Add AI Gateway plugin");
+  });
+
+  it("throws when content is empty or missing", () => {
+    expect(() =>
+      extractCompletionText({ choices: [{ message: { content: "   " } }] }),
+    ).toThrow("empty completion");
+    expect(() => extractCompletionText({ choices: [] })).toThrow(
+      "unexpected response shape",
+    );
+  });
+});
+
+describe("completeWithGateway", () => {
+  it("posts to AI Gateway Chat Completions and omits reasoning_effort on default", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: "Add AI Gateway service" } }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+
+    const text = await completeWithGateway({
+      apiKey: "vck_test_key",
+      model: "google/gemini-2.5-flash-lite",
+      prompt: "Write a short thread title.",
+      reasoningEffort: "default",
+      fetchImpl: fetchMock,
+    });
+
+    expect(text).toBe("Add AI Gateway service");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe(AI_GATEWAY_CHAT_URL);
+    expect(init?.method).toBe("POST");
+    expect(init?.headers).toEqual({
+      authorization: "Bearer vck_test_key",
+      "content-type": "application/json",
+    });
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    expect(body).toEqual({
+      model: "google/gemini-2.5-flash-lite",
+      messages: [{ role: "user", content: "Write a short thread title." }],
+      max_tokens: 512,
+    });
+    expect("reasoning_effort" in body).toBe(false);
+  });
+
+  it("sends reasoning_effort when explicitly configured", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: "feat: add gateway service" } }],
+        }),
+        { status: 200 },
+      ),
+    );
+
+    await completeWithGateway({
+      apiKey: "vck_test_key",
+      model: "openai/gpt-4.1-nano",
+      prompt: "Write a commit message.",
+      reasoningEffort: "none",
+      fetchImpl: fetchMock,
+    });
+
+    const body = JSON.parse(String(fetchMock.mock.calls[0]![1]?.body)) as Record<
+      string,
+      unknown
+    >;
+    expect(body.reasoning_effort).toBe("none");
+  });
+
+  it("redacts API keys from HTTP error responses", async () => {
+    const secret = "vck_super_secret";
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          error: { message: `Invalid key ${secret}` },
+        }),
+        { status: 401 },
+      ),
+    );
+
+    await expect(
+      completeWithGateway({
+        apiKey: secret,
+        model: "google/gemini-2.5-flash-lite",
+        prompt: "Title this.",
+        fetchImpl: fetchMock,
+      }),
+    ).rejects.toThrow("Vercel AI Gateway returned HTTP 401: Invalid key [redacted]");
+  });
+
+  it("rejects oversized responses before parsing", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response("x".repeat(300 * 1024), {
+        status: 200,
+        headers: { "content-length": String(300 * 1024) },
+      }),
+    );
+
+    await expect(
+      completeWithGateway({
+        apiKey: "vck_test_key",
+        model: "google/gemini-2.5-flash-lite",
+        prompt: "Title this.",
+        fetchImpl: fetchMock,
+      }),
+    ).rejects.toThrow("exceeded the size limit");
+  });
+
+  it("propagates caller abort reasons", async () => {
+    const controller = new AbortController();
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      const reason = new Error("Timed out after 8000ms");
+      controller.abort(reason);
+      throw init?.signal?.reason ?? reason;
+    });
+
+    await expect(
+      completeWithGateway({
+        apiKey: "vck_test_key",
+        model: "google/gemini-2.5-flash-lite",
+        prompt: "Title this.",
+        signal: controller.signal,
+        fetchImpl: fetchMock,
+      }),
+    ).rejects.toThrow("Timed out after 8000ms");
+  });
+});
+
+describe("resolveHostGatewayKey", () => {
+  it("prefers Pi's stored vercel-ai-gateway key over AI_GATEWAY_API_KEY", async () => {
+    const readFileImpl = vi.fn(async (path: string) => {
+      expect(path).toBe("/tmp/home/.pi/agent/auth.json");
+      return JSON.stringify({
+        "vercel-ai-gateway": { type: "api_key", key: "  vck_from_pi  " },
+      });
+    });
+
+    const key = await resolveHostGatewayKey({
+      env: { AI_GATEWAY_API_KEY: "vck_from_env" },
+      homeDir: "/tmp/home",
+      readFileImpl,
+    });
+    expect(key).toBe("vck_from_pi");
+  });
+
+  it("respects PI_CODING_AGENT_DIR when resolving auth.json", () => {
+    expect(
+      resolvePiAuthPath(
+        { PI_CODING_AGENT_DIR: "/custom/pi" },
+        "/tmp/home",
+      ),
+    ).toBe("/custom/pi/auth.json");
+  });
+
+  it("falls back to AI_GATEWAY_API_KEY when Pi auth is missing or malformed", async () => {
+    const key = await resolveHostGatewayKey({
+      env: { AI_GATEWAY_API_KEY: " vck_from_env " },
+      homeDir: "/tmp/home",
+      readFileImpl: async () => {
+        throw new Error("ENOENT");
+      },
+    });
+    expect(key).toBe("vck_from_env");
+
+    const keyFromMalformed = await resolveHostGatewayKey({
+      env: { AI_GATEWAY_API_KEY: "vck_from_env" },
+      homeDir: "/tmp/home",
+      readFileImpl: async () => "{not-json",
+    });
+    expect(keyFromMalformed).toBe("vck_from_env");
+  });
+
+  it("returns null when neither Pi auth nor AI_GATEWAY_API_KEY is present", async () => {
+    const key = await resolveHostGatewayKey({
+      env: {},
+      homeDir: "/tmp/home",
+      readFileImpl: async () => JSON.stringify({ other: { type: "api_key", key: "x" } }),
+    });
+    expect(key).toBeNull();
+  });
+});

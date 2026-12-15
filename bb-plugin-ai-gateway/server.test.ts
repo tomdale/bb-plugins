@@ -1,0 +1,219 @@
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  createFakePluginHost,
+  experimental_scanPublicSdkOnly,
+} from "@get-bb/plugin-sdk/testing";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_MODEL } from "./gateway.js";
+import plugin from "./server.js";
+
+const packageRoot = dirname(fileURLToPath(import.meta.url));
+
+describe("ai-gateway plugin server", () => {
+  const originalEnvKey = process.env.AI_GATEWAY_API_KEY;
+
+  afterEach(() => {
+    if (originalEnvKey === undefined) delete process.env.AI_GATEWAY_API_KEY;
+    else process.env.AI_GATEWAY_API_KEY = originalEnvKey;
+  });
+
+  it("uses only public SDK imports and dependencies", async () => {
+    const scan = await experimental_scanPublicSdkOnly(packageRoot, {
+      allow: [/^vitest(?:\/config)?$/],
+    });
+    expect(scan.violations).toEqual([]);
+    expect(scan.privateDependencies).toEqual([]);
+  });
+
+  it("registers a text-only AI service for thread titles and commit messages", async () => {
+    delete process.env.AI_GATEWAY_API_KEY;
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "ai-gateway",
+      settings: { apiKey: "vck_setting_key" },
+    });
+    try {
+      await plugin(bb);
+      const services = harness.inspection.registrations.aiServiceRegistrations;
+      expect(services).toHaveLength(1);
+      const service = services[0]!;
+      expect(service.id).toBe("ai-gateway");
+      expect(service.displayName).toBe("Vercel AI Gateway");
+      expect(typeof service.complete).toBe("function");
+      expect(service.transcribe).toBeUndefined();
+      expect(typeof service.status).toBe("function");
+      expect(await service.status?.()).toEqual({ ready: true });
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("calls AI Gateway directly on the server when apiKey setting is set and applies live setting updates", async () => {
+    delete process.env.AI_GATEWAY_API_KEY;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: "Short thread title" } }],
+        }),
+        { status: 200 },
+      ),
+    );
+
+    const hostRpcSpy = vi.fn();
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "ai-gateway",
+      settings: { apiKey: "vck_setting_key" },
+      experimental_callHostRpc: hostRpcSpy,
+    });
+    try {
+      await plugin(bb);
+      const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
+      const controller = new AbortController();
+
+      const first = await service.complete!("Summarize prompt", {
+        signal: controller.signal,
+      });
+      expect(first).toBe("Short thread title");
+      expect(hostRpcSpy).not.toHaveBeenCalled();
+
+      const firstBody = JSON.parse(
+        String(fetchSpy.mock.calls[0]![1]?.body),
+      ) as Record<string, unknown>;
+      expect(firstBody.model).toBe(DEFAULT_MODEL);
+      expect("reasoning_effort" in firstBody).toBe(false);
+
+      await harness.behavior.setSettings({
+        model: "openai/gpt-4.1-nano",
+        reasoningEffort: "none",
+      });
+      fetchSpy.mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            choices: [{ message: { content: "fix: tighten timeout" } }],
+          }),
+          { status: 200 },
+        ),
+      );
+
+      const second = await service.complete!("Write commit message", {
+        signal: controller.signal,
+      });
+      expect(second).toBe("fix: tighten timeout");
+      const secondBody = JSON.parse(
+        String(fetchSpy.mock.calls[1]![1]?.body),
+      ) as Record<string, unknown>;
+      expect(secondBody.model).toBe("openai/gpt-4.1-nano");
+      expect(secondBody.reasoning_effort).toBe("none");
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("delegates status and complete to the primary host when no server key is configured", async () => {
+    delete process.env.AI_GATEWAY_API_KEY;
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "ai-gateway",
+      sdk: {
+        system: {
+          config: async () => ({ primaryHostId: "host_primary" }),
+        },
+      },
+      experimental_callHostRpc: async ({ method, hostId, input }) => {
+        expect(hostId).toBe("host_primary");
+        if (method === "status") {
+          return { ready: true };
+        }
+        if (method === "complete") {
+          expect(input).toMatchObject({
+            model: DEFAULT_MODEL,
+            prompt: "Name this thread",
+            reasoningEffort: "default",
+          });
+          return { ok: true, text: "Host-resolved title" };
+        }
+        throw new Error(`Unexpected method: ${method}`);
+      },
+    });
+    try {
+      await plugin(bb);
+      const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
+      expect(await service.status?.()).toEqual({ ready: true });
+
+      const text = await service.complete!("Name this thread", {
+        signal: new AbortController().signal,
+      });
+      expect(text).toBe("Host-resolved title");
+      expect(harness.inspection.experimental_hostRpcCalls).toHaveLength(2);
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("reports not ready and throws when neither a server key nor a primary host exists", async () => {
+    delete process.env.AI_GATEWAY_API_KEY;
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "ai-gateway",
+      sdk: {
+        system: {
+          config: async () => ({ primaryHostId: null }),
+        },
+      },
+    });
+    try {
+      await plugin(bb);
+      const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
+      const status = await service.status?.();
+      expect(status?.ready).toBe(false);
+      await expect(
+        service.complete!("Name this thread", {
+          signal: new AbortController().signal,
+        }),
+      ).rejects.toThrow("Add an API key");
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("throws when the host completion returns ok: false", async () => {
+    delete process.env.AI_GATEWAY_API_KEY;
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "ai-gateway",
+      sdk: {
+        system: {
+          config: async () => ({ primaryHostId: "host_primary" }),
+        },
+      },
+      experimental_callHostRpc: async () => ({
+        ok: false,
+        message: "Vercel AI Gateway returned HTTP 429: Rate limit exceeded",
+      }),
+    });
+    try {
+      await plugin(bb);
+      const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
+      await expect(
+        service.complete!("Name this thread", {
+          signal: new AbortController().signal,
+        }),
+      ).rejects.toThrow("HTTP 429: Rate limit exceeded");
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("rejects invalid model settings via schema validation", async () => {
+    delete process.env.AI_GATEWAY_API_KEY;
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "ai-gateway",
+      settings: { apiKey: "vck_setting_key" },
+    });
+    try {
+      await plugin(bb);
+      await expect(
+        harness.behavior.setSettings({ model: "not-a-gateway-id" }),
+      ).rejects.toThrow();
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+});

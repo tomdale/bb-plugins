@@ -1,0 +1,48 @@
+{
+  "name": "bb-plugin-ai-gateway",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Direct Vercel AI Gateway AI service for BB thread titles and commit messages.",
+  "engines": {
+    "bb": ">=0.44",
+    "bbPluginSdk": ">=0.6.5"
+  },
+  "bb": {
+    "name": "AI Gateway",
+    "description": "Thread titles and commit messages through Vercel AI Gateway.",
+    "branding": {
+      "icon": "AiBrain01"
+    },
+    "server": "./server.ts",
+    "host": "./host.ts",
+    "skills": []
+  },
+  "dependencies": {
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.321",
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "better-sqlite3": "^12.11.1",
+    "cron-parser": "^5.10.1",
+    "hono": "^4.13.10",
+    "typescript": "^5.7.0",
+    "vitest": "^4.1.11"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "bb plugin build"
+  },
+  "files": [
+    "README.md",
+    "contract.ts",
+    "gateway.ts",
+    "host.ts",
+    "server.ts",
+    "tsconfig.json",
+    "dist"
+  ]
+}
