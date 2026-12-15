@@ -496,28 +496,37 @@ Set **Status** to _filed_ with a link once a request goes upstream.
 ## Attach plugin data to every submit of a composer
 
 - **Status:** not filed
-- **Observed:** BB 0.44.0, Plugin SDK 0.6.5
-- **Use case:** Workstreams' New thread banner shows a Product or feature for
-  the draft (picked by hand or classified) and needs the server's
-  `message.dispatch` hook to file the new thread with it, whichever way the
-  user submits.
-- **Limit:** `experimental_data` reaches dispatch hooks only through the
-  plugin's own `composer.submit(options)`. A plugin cannot add data to a submit
-  the user starts: BB's Enter key calls the prompt box's `onSubmit` directly
-  (`PromptBoxInternal.tsx` `submitPrompt`), firing no form `submit` event, and
-  the composer has no before-submit hook or standing submission data. The
-  banner's capture-phase `submit` listener on `form[data-promptbox]` sees only
-  send-button clicks, so a manually picked identity was lost on Enter.
-- **Workaround:** the banner reports each draft's text and identity to the
-  plugin server as they change (`draftIdentity`), and the dispatch hook pairs a
-  fresh first message with the reported draft of the same text, waiting up to
-  10 seconds for a report that arrives after the dispatch (`ComposedDrafts`).
-  Identical drafts in two windows can pair with either thread, and the form
-  listener still depends on BB's markup.
+- **Tested on:** BB 0.52.0 / Workstreams pins SDK 0.6.216 (host SDK 0.6.321; first seen on BB 0.44.0 / SDK 0.6.5)
+- **Use case:** Workstreams' New thread banner (`NewThreadRouting.tsx`) shows a
+  workstream for the draft (picked by hand or classified) and needs the server's
+  `message.dispatch` hook to file the new thread with that workstream, whichever
+  way the user submits.
+- **Limit:** `experimental_data` reaches dispatch hooks only when a plugin
+  calls `composer.submit(options)`. A plugin cannot attach metadata to a
+  user-initiated send: BB's Enter handler calls `onSubmit` directly
+  (`PromptBoxInternal.tsx` `submitPrompt`) without dispatching a native
+  `submit` event, and BB can mount or replace `form[data-promptbox]` after a
+  loading placeholder. The composer SDK omits both a pre-submit hook and
+  standing submission metadata.
+- **Workaround:** `NewThreadRouting.tsx` delegates capture-phase `submit` and
+  plain-`Enter` `keydown` listeners to the local
+  `[data-app-composer-role="primary"]` shell so form replacement and keyboard
+  sends both submit through `composer.submit(options)` with routing metadata
+  (leaving Shift+Enter, IME composition, coarse-pointer keyboards, and open
+  menus or typeahead popovers to BB). The banner also sends each draft's text
+  and workstream to the plugin server (`draftIdentity`) as the user types. If
+  BB sends through a host callback that bypasses both DOM events, Workstreams'
+  `message.dispatch` hook matches the first message to that saved draft in
+  `ComposedDrafts`, waiting up to 10 seconds when `draftIdentity` finishes
+  after dispatch. Identical drafts in two windows can still match either
+  thread, and the capture listeners depend on BB's internal composer markup
+  (`[data-app-composer-role="primary"]`, `form[data-promptbox]`,
+  `[data-promptbox-typeahead-menu]`).
 - **Possible API:** `composer.setSubmissionData(json | null)`, scoped to the
   calling plugin and cleared with the slot, that BB attaches as
   `experimental_submission` to every submit of that composer; or an
-  `onBeforeSubmit(listener)` that may return data for the submit.
+  `onBeforeSubmit(listener)` pre-submit hook that returns metadata for the
+  submit.
 
 ## Place composer content below the prompt box
 
