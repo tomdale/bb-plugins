@@ -129,23 +129,42 @@ export const reviewWorktreeSchema = z.object({
   createdAtMs: z.number(),
 });
 export type ReviewWorktree = z.infer<typeof reviewWorktreeSchema>;
+export const cleanupKindSchema = z.enum(["review", "worktree", "workspace"]);
+export type CleanupKind = z.infer<typeof cleanupKindSchema>;
 export const deleteReviewResultSchema = z.object({
   status: z.enum(["deleted", "dry-run", "already-removed"]),
   selector: z.string().min(1).max(200),
   path: absolutePath,
 });
 export type DeleteReviewResult = z.infer<typeof deleteReviewResultSchema>;
+export const deleteEntryResultSchema = z.object({
+  status: z.enum([
+    "deleted",
+    "dry-run",
+    "blocked",
+    "protected",
+    "already-removed",
+  ]),
+  selector,
+  path: absolutePath,
+  blockers: z.array(z.string()),
+});
+export type DeleteEntryResult = z.infer<typeof deleteEntryResultSchema>;
 export const cleanupSettingsSchema = z.object({
   autoCleanupReviewsOnArchive: z.boolean(),
+  autoCleanupWorkspacesOnArchive: z.boolean(),
   archiveGraceMinutes: z.number().int().min(0).max(10080),
+  retryUnmergedDays: z.number().int().min(0).max(90),
   reviewOrphanSweepMode: z.enum(["off", "preview", "auto"]),
   reviewOrphanMinAgeDays: z.number().int().min(0).max(365),
+  workspaceOrphanSweepMode: z.enum(["off", "preview", "auto"]),
+  workspaceOrphanMinAgeDays: z.number().int().min(0).max(365),
 });
 export type CleanupSettings = z.infer<typeof cleanupSettingsSchema>;
 export const cleanupQueueItemSchema = z.object({
   hostId: id,
   path: absolutePath,
-  kind: z.enum(["review"]),
+  kind: cleanupKindSchema,
   selector: z.string().min(1).max(200),
   source: z.string().min(1).max(80),
   dueAt: z.number(),
@@ -159,7 +178,7 @@ export const cleanupHistoryItemSchema = z.object({
   id: z.number().int().positive(),
   hostId: id,
   path: absolutePath,
-  kind: z.enum(["review"]),
+  kind: cleanupKindSchema,
   selector: z.string().min(1).max(200),
   outcome: z.string().min(1).max(80),
   detail: z.string().nullable(),
@@ -170,10 +189,28 @@ export const cleanupReviewStatusSchema = reviewWorktreeSchema.extend({
   inUse: z.boolean(),
   queuedDueAt: z.number().nullable(),
 });
+export const cleanupEntryStatusSchema = z.object({
+  selector,
+  kind: z.enum(["worktree", "workspace"]),
+  type: entrySchema.shape.type,
+  groupName: z.string(),
+  changeName: z.string(),
+  path: absolutePath,
+  state: z.string(),
+  modifiedAtMs: z.number(),
+  inUse: z.boolean(),
+  protectedReason: z
+    .enum(["default-branch", "project-source", "stale"])
+    .nullable(),
+  queuedDueAt: z.number().nullable(),
+  lastBlocker: z.string().nullable(),
+});
+export type CleanupEntryStatus = z.infer<typeof cleanupEntryStatusSchema>;
 export const cleanupStatusSchema = z.object({
   hostId: id,
   settings: cleanupSettingsSchema,
   reviews: z.array(cleanupReviewStatusSchema),
+  entries: z.array(cleanupEntryStatusSchema),
   queue: z.array(cleanupQueueItemSchema),
   history: z.array(cleanupHistoryItemSchema),
 });
@@ -182,14 +219,50 @@ export const cleanupRunResultSchema = z.object({
   hostId: id,
   dryRun: z.boolean(),
   deleted: z.array(
-    z.object({ selector: z.string(), path: absolutePath, source: z.string() }),
+    z.object({
+      kind: cleanupKindSchema,
+      selector: z.string(),
+      path: absolutePath,
+      source: z.string(),
+    }),
   ),
-  skippedInUse: z.array(z.object({ selector: z.string(), path: absolutePath })),
+  blocked: z.array(
+    z.object({
+      kind: cleanupKindSchema,
+      selector: z.string(),
+      path: absolutePath,
+      blockers: z.array(z.string()),
+    }),
+  ),
+  skippedInUse: z.array(
+    z.object({
+      kind: cleanupKindSchema,
+      selector: z.string(),
+      path: absolutePath,
+    }),
+  ),
+  skippedProtected: z.array(
+    z.object({
+      kind: cleanupKindSchema,
+      selector: z.string(),
+      path: absolutePath,
+      reason: z.string(),
+    }),
+  ),
   alreadyRemoved: z.array(
-    z.object({ selector: z.string(), path: absolutePath }),
+    z.object({
+      kind: cleanupKindSchema,
+      selector: z.string(),
+      path: absolutePath,
+    }),
   ),
   errors: z.array(
-    z.object({ selector: z.string(), path: absolutePath, error: z.string() }),
+    z.object({
+      kind: cleanupKindSchema,
+      selector: z.string(),
+      path: absolutePath,
+      error: z.string(),
+    }),
   ),
 });
 export type CleanupRunResult = z.infer<typeof cleanupRunResultSchema>;
@@ -206,6 +279,16 @@ export const hostContract = defineRpcContract({
       })
       .strict(),
     output: deleteReviewResultSchema,
+  },
+  deleteEntry: {
+    input: z
+      .object({
+        selector,
+        path: absolutePath,
+        dryRun: z.boolean().optional(),
+      })
+      .strict(),
+    output: deleteEntryResultSchema,
   },
   createEnvironment: {
     input: z
@@ -285,6 +368,8 @@ export const rpcContract = defineRpcContract({
         dryRun: z.boolean().optional(),
         includeOrphans: z.boolean().optional(),
         allUnused: z.boolean().optional(),
+        kinds: z.array(cleanupKindSchema).min(1).optional(),
+        selector: z.string().min(1).max(200).optional(),
       })
       .strict(),
     output: cleanupRunResultSchema,
@@ -301,6 +386,7 @@ export const rpcContract = defineRpcContract({
   },
 });
 export type Entry = z.infer<typeof entrySchema>;
+export type Inventory = z.infer<typeof inventorySchema>;
 export type Detail = z.infer<typeof detailSchema>;
 export type Bootstrap = z.infer<typeof bootstrapSchema>;
 export type Job = z.infer<typeof jobSchema>;

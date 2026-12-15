@@ -152,6 +152,22 @@ export function resolveCheckout(detail: Detail, requestedPath: string): string {
   return requestedPath;
 }
 
+const PROTECTED_CHANGE_NAMES = new Set(["main", "master"]);
+
+export function isProtectedChangeName(changeName: string): boolean {
+  return PROTECTED_CHANGE_NAMES.has(changeName.trim().toLowerCase());
+}
+
+/**
+ * Extracts the JSON envelope from `wf` stdout when a leading shell hint
+ * (such as `Run: cd <dir>`) precedes the JSON object.
+ */
+export function extractJsonEnvelope(output: string): string {
+  const trimmed = output.trim();
+  const envelopeStart = trimmed.startsWith("{") ? 0 : trimmed.indexOf("\n{");
+  return envelopeStart > 0 ? trimmed.slice(envelopeStart + 1).trim() : trimmed;
+}
+
 export function isWithin(path: string, root: string): boolean {
   return path === root || path.startsWith(`${root.replace(/\/$/, "")}/`);
 }
@@ -191,7 +207,8 @@ export function buildOperation(
 }
 
 export function createWorkforest(signal: AbortSignal) {
-  const run = (args: string[]) => runCommand(args, { signal });
+  const run = (args: string[], options?: { timeoutMs?: number }) =>
+    runCommand(args, { signal, timeoutMs: options?.timeoutMs });
   return {
     inventory: async () =>
       parseEnvelope(await run(["list", "--json"]), inventorySchema),
@@ -200,11 +217,14 @@ export function createWorkforest(signal: AbortSignal) {
         await run(["template", "list", "--json"]),
         z.object({ templates: z.array(templateSchema) }),
       ).templates,
-    detail: async (selector: string) =>
-      parseEnvelope(await run(["status", selector, "--json"]), detailSchema),
-    preview: async (selector: string) =>
+    detail: async (selector: string, options?: { timeoutMs?: number }) =>
       parseEnvelope(
-        await run(["delete", selector, "--dry-run", "--json"]),
+        await run(["status", selector, "--json"], options),
+        detailSchema,
+      ),
+    preview: async (selector: string, options?: { timeoutMs?: number }) =>
+      parseEnvelope(
+        await run(["delete", selector, "--dry-run", "--json"], options),
         previewSchema,
       ),
     logs: async (selector: string) => ({

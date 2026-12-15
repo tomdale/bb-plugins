@@ -2,10 +2,12 @@ import { posix } from "node:path";
 import { z } from "zod";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
+  cleanupKindSchema,
   cleanupSettingsSchema,
   hostContract,
   rpcContract,
   targetSchema,
+  type CleanupKind,
   type CleanupSettings,
   type Detail,
   type Entry,
@@ -71,11 +73,22 @@ export default function plugin(bb: BbPluginApi, options?: CleanupOptions) {
       label: "Clean up PR review worktrees after threads archive",
       default: true,
     },
+    autoCleanupWorkspacesOnArchive: {
+      type: "boolean",
+      label: "Clean up merged worktrees and workspaces after threads archive",
+      default: true,
+    },
     archiveGraceMinutes: {
       type: "number",
-      label: "Minutes to wait after archiving before removing review worktrees",
+      label: "Minutes to wait after archiving before cleaning up checkouts",
       default: 15,
       experimental_schema: z.number().int().min(0).max(10080),
+    },
+    retryUnmergedDays: {
+      type: "number",
+      label: "Days to keep retrying archived checkouts blocked by unmerged PRs",
+      default: 14,
+      experimental_schema: z.number().int().min(0).max(90),
     },
     reviewOrphanSweepMode: {
       type: "select",
@@ -89,39 +102,78 @@ export default function plugin(bb: BbPluginApi, options?: CleanupOptions) {
       default: 7,
       experimental_schema: z.number().int().min(0).max(365),
     },
+    workspaceOrphanSweepMode: {
+      type: "select",
+      label: "Periodic sweep for unreferenced merged worktrees and workspaces",
+      options: ["off", "preview", "auto"],
+      default: "preview",
+    },
+    workspaceOrphanMinAgeDays: {
+      type: "number",
+      label: "Minimum age in days for orphan worktree and workspace sweep",
+      default: 7,
+      experimental_schema: z.number().int().min(0).max(365),
+    },
   });
+  function sanitizeSweepMode(value: unknown): "off" | "preview" | "auto" {
+    return value === "off" || value === "preview" || value === "auto"
+      ? value
+      : "preview";
+  }
+  function sanitizeInt(
+    value: unknown,
+    fallback: number,
+    min: number,
+    max: number,
+  ): number {
+    return typeof value === "number" &&
+      Number.isInteger(value) &&
+      value >= min &&
+      value <= max
+      ? value
+      : fallback;
+  }
   async function readCleanupSettings(): Promise<CleanupSettings> {
     const raw = await settings.get();
-    const mode =
-      raw.reviewOrphanSweepMode === "off" ||
-      raw.reviewOrphanSweepMode === "preview" ||
-      raw.reviewOrphanSweepMode === "auto"
-        ? raw.reviewOrphanSweepMode
-        : "preview";
     return cleanupSettingsSchema.parse({
       autoCleanupReviewsOnArchive:
         typeof raw.autoCleanupReviewsOnArchive === "boolean"
           ? raw.autoCleanupReviewsOnArchive
           : true,
-      archiveGraceMinutes:
-        typeof raw.archiveGraceMinutes === "number" &&
-        Number.isInteger(raw.archiveGraceMinutes) &&
-        raw.archiveGraceMinutes >= 0 &&
-        raw.archiveGraceMinutes <= 10080
-          ? raw.archiveGraceMinutes
-          : 15,
-      reviewOrphanSweepMode: mode,
-      reviewOrphanMinAgeDays:
-        typeof raw.reviewOrphanMinAgeDays === "number" &&
-        Number.isInteger(raw.reviewOrphanMinAgeDays) &&
-        raw.reviewOrphanMinAgeDays >= 0 &&
-        raw.reviewOrphanMinAgeDays <= 365
-          ? raw.reviewOrphanMinAgeDays
-          : 7,
+      autoCleanupWorkspacesOnArchive:
+        typeof raw.autoCleanupWorkspacesOnArchive === "boolean"
+          ? raw.autoCleanupWorkspacesOnArchive
+          : true,
+      archiveGraceMinutes: sanitizeInt(raw.archiveGraceMinutes, 15, 0, 10080),
+      retryUnmergedDays: sanitizeInt(raw.retryUnmergedDays, 14, 0, 90),
+      reviewOrphanSweepMode: sanitizeSweepMode(raw.reviewOrphanSweepMode),
+      reviewOrphanMinAgeDays: sanitizeInt(
+        raw.reviewOrphanMinAgeDays,
+        7,
+        0,
+        365,
+      ),
+      workspaceOrphanSweepMode: sanitizeSweepMode(raw.workspaceOrphanSweepMode),
+      workspaceOrphanMinAgeDays: sanitizeInt(
+        raw.workspaceOrphanMinAgeDays,
+        7,
+        0,
+        365,
+      ),
     });
   }
+  const inventoryCache = new Map<
+    string,
+    { expires: number; result: ReturnType<typeof inventory> }
+  >();
   const coordination = registerCoordination(bb);
-  const cleanup = registerCleanup(bb, host, readCleanupSettings, options);
+  const cleanup = registerCleanup(bb, host, readCleanupSettings, {
+    ...options,
+    onMutated: (hostId) => {
+      inventoryCache.delete(hostId);
+      options?.onMutated?.(hostId);
+    },
+  });
   const sourceProjects = new Map<string, Promise<{ projectId: string }>>();
   async function sourceProject(hostId: string, sourceId: string) {
     const key = JSON.stringify([hostId, sourceId]);
@@ -297,10 +349,6 @@ export default function plugin(bb: BbPluginApi, options?: CleanupOptions) {
     },
   });
 
-  const inventoryCache = new Map<
-    string,
-    { expires: number; result: ReturnType<typeof inventory> }
-  >();
   async function inventory(hostId: string) {
     return host.call("inventory", null, { hostId });
   }
@@ -374,8 +422,21 @@ export default function plugin(bb: BbPluginApi, options?: CleanupOptions) {
     preview: ({ hostId, selector }) =>
       host.call("preview", { selector }, { hostId }),
     cleanupStatus: ({ hostId }) => cleanup.status(hostId),
-    runCleanup: ({ hostId, dryRun, includeOrphans, allUnused }) =>
-      cleanup.runForHost(hostId, { dryRun, includeOrphans, allUnused }),
+    runCleanup: ({
+      hostId,
+      dryRun,
+      includeOrphans,
+      allUnused,
+      kinds,
+      selector,
+    }) =>
+      cleanup.runForHost(hostId, {
+        dryRun,
+        includeOrphans,
+        allUnused,
+        kinds,
+        selector,
+      }),
     start: async ({ hostId, operation }) => {
       const result = await host.call("start", operation, { hostId });
       inventoryCache.delete(hostId);
@@ -441,9 +502,9 @@ export default function plugin(bb: BbPluginApi, options?: CleanupOptions) {
       },
       {
         name: "cleanup",
-        summary: "Inspect or run safe Workforest review worktree cleanup",
+        summary: "Inspect or run safe Workforest checkout cleanup",
         usage:
-          "bb workforest cleanup status <host-id> | run <host-id> [--dry-run] [--include-orphans] [--all-unused]",
+          "bb workforest cleanup status <host-id> | run <host-id> [--dry-run] [--include-orphans] [--all-unused] [--kind review|worktree|workspace] [--selector <selector>]",
       },
     ],
     async run(argv) {
@@ -451,7 +512,7 @@ export default function plugin(bb: BbPluginApi, options?: CleanupOptions) {
       if (command === "cleanup") {
         const [subcommand, hostId, ...flags] = rest;
         const usage =
-          "Usage: bb workforest cleanup status <host-id> | run <host-id> [--dry-run] [--include-orphans] [--all-unused]";
+          "Usage: bb workforest cleanup status <host-id> | run <host-id> [--dry-run] [--include-orphans] [--all-unused] [--kind review|worktree|workspace] [--selector <selector>]";
         if (
           !hostId ||
           (subcommand !== "status" && subcommand !== "run") ||
@@ -459,22 +520,51 @@ export default function plugin(bb: BbPluginApi, options?: CleanupOptions) {
         ) {
           return { exitCode: 1, stderr: usage };
         }
-        const allowedFlags = new Set([
-          "--dry-run",
-          "--include-orphans",
-          "--all-unused",
-        ]);
-        if (flags.some((flag) => !allowedFlags.has(flag))) {
-          return { exitCode: 1, stderr: usage };
+        let dryRun = false;
+        let includeOrphans = false;
+        let allUnused = false;
+        const parsedKinds: CleanupKind[] = [];
+        let selectorFilter: string | undefined;
+        for (let i = 0; i < flags.length; i++) {
+          const flag = flags[i]!;
+          if (flag === "--dry-run") {
+            dryRun = true;
+          } else if (flag === "--include-orphans") {
+            includeOrphans = true;
+          } else if (flag === "--all-unused") {
+            allUnused = true;
+          } else if (flag === "--kind" || flag.startsWith("--kind=")) {
+            const rawValue = flag.startsWith("--kind=")
+              ? flag.slice("--kind=".length)
+              : flags[++i];
+            if (!rawValue) return { exitCode: 1, stderr: usage };
+            for (const part of rawValue.split(",")) {
+              const parsed = cleanupKindSchema.safeParse(part.trim());
+              if (!parsed.success) return { exitCode: 1, stderr: usage };
+              if (!parsedKinds.includes(parsed.data)) {
+                parsedKinds.push(parsed.data);
+              }
+            }
+          } else if (flag === "--selector" || flag.startsWith("--selector=")) {
+            const rawValue = flag.startsWith("--selector=")
+              ? flag.slice("--selector=".length)
+              : flags[++i];
+            if (!rawValue?.trim()) return { exitCode: 1, stderr: usage };
+            selectorFilter = rawValue.trim();
+          } else {
+            return { exitCode: 1, stderr: usage };
+          }
         }
         try {
           const result =
             subcommand === "status"
               ? await cleanup.status(hostId)
               : await cleanup.runForHost(hostId, {
-                  dryRun: flags.includes("--dry-run"),
-                  includeOrphans: flags.includes("--include-orphans"),
-                  allUnused: flags.includes("--all-unused"),
+                  dryRun,
+                  includeOrphans,
+                  allUnused,
+                  ...(parsedKinds.length > 0 ? { kinds: parsedKinds } : {}),
+                  ...(selectorFilter ? { selector: selectorFilter } : {}),
                 });
           return { exitCode: 0, stdout: JSON.stringify(result, null, 2) };
         } catch (error) {

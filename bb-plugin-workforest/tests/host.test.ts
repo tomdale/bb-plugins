@@ -5,13 +5,22 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
 import { detail } from "./fixtures.js";
 
-const commands = vi.hoisted(() => ({ run: vi.fn() }));
+const commands = vi.hoisted(() => ({
+  run: vi.fn(),
+  inventory: vi.fn(),
+  detail: vi.fn(),
+  preview: vi.fn(),
+}));
 vi.mock("../workforest.js", async (importOriginal) => {
   const original = await importOriginal<typeof import("../workforest.js")>();
   return {
     ...original,
     createWorkforest: () => ({
-      detail: async () => detail,
+      inventory: () => commands.inventory(),
+      detail: (sel: string, opts?: { timeoutMs?: number }) =>
+        commands.detail(sel, opts),
+      preview: (sel: string, opts?: { timeoutMs?: number }) =>
+        commands.preview(sel, opts),
       templates: async () => [
         { id: "example+variant", repositories: ["o/r"], config: {} },
       ],
@@ -26,9 +35,25 @@ afterEach(async () => {
   for (const dir of tempDirs.splice(0)) {
     await rm(dir, { recursive: true, force: true });
   }
+  commands.run.mockReset();
+  commands.inventory.mockReset();
+  commands.detail.mockReset();
+  commands.preview.mockReset();
   vi.resetModules();
 });
 async function setup() {
+  commands.detail.mockImplementation(async () => detail);
+  commands.inventory.mockImplementation(async () => ({
+    workspaces: [],
+    repositories: [],
+  }));
+  commands.preview.mockImplementation(async (sel: string) => ({
+    selector: sel,
+    path: detail.path,
+    blocked: false,
+    blockers: [],
+    notes: [],
+  }));
   const { default: entry } = await import("../host.js");
   const harness = experimental_createHostEntryHarness(entry);
   disposers.push(() => harness.experimental_dispose());
@@ -322,5 +347,259 @@ describe("host operation lifecycle", () => {
       selector: join(repoDir, "pr-999-missing"),
       path: join(repoDir, "pr-999-missing"),
     });
+  });
+
+  it("safely deletes top-level worktrees and workspaces with non-forced wf delete while protecting canonical checkouts", async () => {
+    const root = await mkdtemp(join(tmpdir(), "wf-host-entries-"));
+    tempDirs.push(root);
+    const reposRoot = join(root, "repos");
+    const workspacesRoot = join(root, "workspaces");
+    const mainPath = join(reposRoot, "api", "main");
+    const canaryPath = join(reposRoot, "next", "canary");
+    const featurePath = join(reposRoot, "api", "fix-bug");
+    const wsPath = join(workspacesRoot, "stack", "combo");
+    await mkdir(mainPath, { recursive: true });
+    await mkdir(canaryPath, { recursive: true });
+    await mkdir(featurePath, { recursive: true });
+    await mkdir(wsPath, { recursive: true });
+
+    const host = await setup();
+    commands.inventory.mockResolvedValue({
+      repositories: [
+        {
+          selector: "api/main",
+          type: "worktree",
+          groupName: "api",
+          changeName: "main",
+          path: mainPath,
+          state: "ready",
+          repository: "api",
+          modifiedAtMs: 1000,
+        },
+        {
+          selector: "next/canary",
+          type: "worktree",
+          groupName: "next",
+          changeName: "canary",
+          path: canaryPath,
+          state: "ready",
+          repository: "next",
+          modifiedAtMs: 1000,
+        },
+        {
+          selector: "api/fix-bug",
+          type: "worktree",
+          groupName: "api",
+          changeName: "fix-bug",
+          path: featurePath,
+          state: "ready",
+          repository: "api",
+          modifiedAtMs: 1000,
+        },
+      ],
+      workspaces: [
+        {
+          selector: "stack/combo",
+          type: "template-workspace",
+          groupName: "stack",
+          changeName: "combo",
+          path: wsPath,
+          state: "ready",
+          repos: ["api", "front"],
+          modifiedAtMs: 1000,
+        },
+      ],
+    });
+    commands.detail.mockImplementation(async (sel: string) => ({
+      selector: sel,
+      path:
+        sel === "next/canary"
+          ? canaryPath
+          : sel === "stack/combo"
+            ? wsPath
+            : featurePath,
+      repositories: [
+        {
+          name: sel.split("/")[0]!,
+          path: sel === "next/canary" ? canaryPath : featurePath,
+          branch: sel === "next/canary" ? "canary" : "feat/fix-bug",
+          defaultBranch: sel === "next/canary" ? "canary" : "main",
+          state: "clean",
+          dirty: { total: 0 },
+          ahead: 0,
+          behind: 0,
+          integrated: true,
+          setup: null,
+        },
+      ],
+      tasks: [],
+    }));
+    commands.run.mockImplementation(async (args: string[]) => {
+      if (args[0] === "config") {
+        return JSON.stringify({
+          ok: true,
+          data: {
+            resolvedDirectories: {
+              repos: reposRoot,
+              workspaces: workspacesRoot,
+            },
+          },
+        });
+      }
+      if (args[0] === "delete") {
+        expect(args).not.toContain("--force");
+        const sel = args[1]!;
+        const targetPath = sel === "stack/combo" ? wsPath : featurePath;
+        return JSON.stringify({
+          ok: true,
+          data: {
+            action: "deleted",
+            selector: sel,
+            type: sel === "stack/combo" ? "template-workspace" : "worktree",
+            path: targetPath,
+          },
+        });
+      }
+      throw new Error(`Unexpected command: ${args.join(" ")}`);
+    });
+
+    // 1. Canonical `main` checkout is rejected statically without invoking detail/preview/delete.
+    expect(
+      await host.experimental_call("deleteEntry", {
+        selector: "api/main",
+        path: mainPath,
+      }),
+    ).toMatchObject({ status: "protected", selector: "api/main" });
+    expect(commands.detail).not.toHaveBeenCalled();
+
+    // 2. Non-`main` default branch (`canary`) is rejected via detail without invoking preview/delete.
+    expect(
+      await host.experimental_call("deleteEntry", {
+        selector: "next/canary",
+        path: canaryPath,
+      }),
+    ).toMatchObject({ status: "protected", selector: "next/canary" });
+    expect(commands.preview).not.toHaveBeenCalled();
+
+    // 3. Blocked preview returns `blocked` with blockers and never calls `wf delete`.
+    commands.preview.mockResolvedValueOnce({
+      selector: "api/fix-bug",
+      path: featurePath,
+      blocked: true,
+      blockers: [{ message: "api: feat/fix-bug is not proven integrated." }],
+      notes: [],
+    });
+    expect(
+      await host.experimental_call("deleteEntry", {
+        selector: "api/fix-bug",
+        path: featurePath,
+      }),
+    ).toEqual({
+      status: "blocked",
+      selector: "api/fix-bug",
+      path: featurePath,
+      blockers: ["api: feat/fix-bug is not proven integrated."],
+    });
+    expect(
+      commands.run.mock.calls.filter((call) => call[0][0] === "delete"),
+    ).toHaveLength(0);
+
+    // 4. Dry-run on clean integrated entry returns `dry-run` without calling real `wf delete`.
+    commands.preview.mockResolvedValueOnce({
+      selector: "api/fix-bug",
+      path: featurePath,
+      blocked: false,
+      blockers: [],
+      notes: [],
+    });
+    expect(
+      await host.experimental_call("deleteEntry", {
+        selector: "api/fix-bug",
+        path: featurePath,
+        dryRun: true,
+      }),
+    ).toEqual({
+      status: "dry-run",
+      selector: "api/fix-bug",
+      path: featurePath,
+      blockers: [],
+    });
+
+    // 5. Real delete runs non-forced `wf delete <selector> --json`.
+    commands.preview.mockResolvedValueOnce({
+      selector: "stack/combo",
+      path: wsPath,
+      blocked: false,
+      blockers: [],
+      notes: [],
+    });
+    expect(
+      await host.experimental_call("deleteEntry", {
+        selector: "stack/combo",
+        path: wsPath,
+      }),
+    ).toEqual({
+      status: "deleted",
+      selector: "stack/combo",
+      path: wsPath,
+      blockers: [],
+    });
+    expect(commands.run).toHaveBeenLastCalledWith(
+      ["delete", "stack/combo", "--json"],
+      expect.objectContaining({ timeoutMs: 5 * 60 * 1000 }),
+    );
+
+    // 6. Race where `wf delete` rejects with JSON blocker error envelope returns `blocked`.
+    commands.preview.mockResolvedValueOnce({
+      selector: "api/fix-bug",
+      path: featurePath,
+      blocked: false,
+      blockers: [],
+      notes: [],
+    });
+    commands.run.mockImplementationOnce(async () => {
+      throw new Error(
+        JSON.stringify({
+          ok: false,
+          error: {
+            kind: "operational",
+            message:
+              "Cannot delete api/fix-bug.\nBlockers:\n  - api: worktree has uncommitted changes.",
+          },
+        }),
+      );
+    });
+    expect(
+      await host.experimental_call("deleteEntry", {
+        selector: "api/fix-bug",
+        path: featurePath,
+      }),
+    ).toMatchObject({
+      status: "blocked",
+      selector: "api/fix-bug",
+      blockers: [expect.stringContaining("uncommitted changes")],
+    });
+
+    // 7. Missing directory absent from inventory returns `already-removed`.
+    const missingPath = join(reposRoot, "api", "gone-branch");
+    expect(
+      await host.experimental_call("deleteEntry", {
+        selector: "api/gone-branch",
+        path: missingPath,
+      }),
+    ).toEqual({
+      status: "already-removed",
+      selector: "api/gone-branch",
+      path: missingPath,
+      blockers: [],
+    });
+
+    // 8. Path mismatch for an active selector is rejected.
+    await expect(
+      host.experimental_call("deleteEntry", {
+        selector: "api/fix-bug",
+        path: join(reposRoot, "api", "wrong-path"),
+      }),
+    ).rejects.toThrow(/no longer matches/);
   });
 });

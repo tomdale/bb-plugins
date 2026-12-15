@@ -8,6 +8,8 @@ import { discoverReviewWorktrees } from "./reviews.js";
 import {
   buildOperation,
   createWorkforest,
+  extractJsonEnvelope,
+  isProtectedChangeName,
   isWithin,
   parseEnvelope,
   runCommand,
@@ -55,6 +57,22 @@ async function canonicalPath(path: string): Promise<string> {
   } catch {
     return resolve(path);
   }
+}
+
+function extractWfErrorMessage(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  try {
+    const parsed = JSON.parse(extractJsonEnvelope(raw)) as {
+      ok?: boolean;
+      error?: { message?: unknown };
+    };
+    if (parsed?.ok === false && typeof parsed.error?.message === "string") {
+      return parsed.error.message;
+    }
+  } catch {
+    // Plain text error output.
+  }
+  return raw;
 }
 
 async function sources(signal: AbortSignal): Promise<WorkforestSource[]> {
@@ -161,16 +179,10 @@ export default experimental_defineHostEntry({
           signal: context.signal,
           timeoutMs: 5 * 60 * 1000,
         });
-        const trimmed = output.trim();
         // `wf delete --json` prints a shell `cd` hint line before the JSON
         // envelope when invoked with cwd inside the removed review worktree.
-        const envelopeStart = trimmed.startsWith("{")
-          ? 0
-          : trimmed.indexOf("\n{");
-        const jsonText =
-          envelopeStart > 0 ? trimmed.slice(envelopeStart + 1).trim() : trimmed;
         parseEnvelope(
-          jsonText,
+          extractJsonEnvelope(output),
           z.object({
             type: z.literal("review-worktree"),
             path: z.string().startsWith("/"),
@@ -180,6 +192,151 @@ export default experimental_defineHostEntry({
           status: dryRun ? ("dry-run" as const) : ("deleted" as const),
           selector: matched.selector,
           path: matched.path,
+        };
+      } finally {
+        cleanupRunning = false;
+      }
+    },
+    deleteEntry: async ({ selector, path, dryRun }, context) => {
+      if (running || taskRunning || cleanupRunning)
+        throw new Error(
+          "Another Workforest operation is running on this machine.",
+        );
+      cleanupRunning = true;
+      try {
+        const workforest = createWorkforest(context.signal);
+        const [dirs, inv] = await Promise.all([
+          resolvedDirectories(context.signal),
+          workforest.inventory(),
+        ]);
+        const entries = [...inv.repositories, ...inv.workspaces];
+        const requested = resolve(path);
+        const matched =
+          entries.find((item) => item.selector === selector) ?? null;
+        if (!matched) {
+          const reposRoot = resolve(dirs.repos);
+          const workspacesRoot = resolve(dirs.workspaces);
+          const insideManagedRoot =
+            (requested !== reposRoot && isWithin(requested, reposRoot)) ||
+            (requested !== workspacesRoot &&
+              isWithin(requested, workspacesRoot));
+          if (insideManagedRoot) {
+            try {
+              await stat(requested);
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+                return {
+                  status: "already-removed" as const,
+                  selector,
+                  path: requested,
+                  blockers: [],
+                };
+              }
+            }
+          }
+          throw new Error("Path is not an active Workforest entry.");
+        }
+
+        const matchedPath = resolve(matched.path);
+        if (
+          matchedPath !== requested &&
+          (await canonicalPath(matchedPath)) !==
+            (await canonicalPath(requested))
+        ) {
+          throw new Error(
+            "Workforest entry path no longer matches the requested checkout.",
+          );
+        }
+
+        if (isProtectedChangeName(matched.changeName)) {
+          return {
+            status: "protected" as const,
+            selector: matched.selector,
+            path: matched.path,
+            blockers: ["Refusing to delete canonical default-branch checkout."],
+          };
+        }
+
+        const detail = await workforest.detail(matched.selector, {
+          timeoutMs: 60_000,
+        });
+        if (matched.type === "worktree") {
+          const canonicalRepo = detail.repositories.find(
+            (repo) =>
+              repo.defaultBranch !== null &&
+              repo.defaultBranch.length > 0 &&
+              (matched.changeName === repo.defaultBranch ||
+                repo.branch === repo.defaultBranch),
+          );
+          if (canonicalRepo) {
+            return {
+              status: "protected" as const,
+              selector: matched.selector,
+              path: matched.path,
+              blockers: [
+                `Refusing to delete canonical default-branch checkout (${canonicalRepo.defaultBranch}).`,
+              ],
+            };
+          }
+        }
+
+        const preview = await workforest.preview(matched.selector, {
+          timeoutMs: 120_000,
+        });
+        if (preview.blocked) {
+          return {
+            status: "blocked" as const,
+            selector: matched.selector,
+            path: matched.path,
+            blockers: preview.blockers.map((blocker) => blocker.message),
+          };
+        }
+        if (dryRun) {
+          return {
+            status: "dry-run" as const,
+            selector: matched.selector,
+            path: matched.path,
+            blockers: [],
+          };
+        }
+
+        // Top-level worktrees and workspaces are always removed with non-forced `wf delete`
+        // so dirty trees, unmerged branches, or unmerged nested tasks are never discarded.
+        let output: string;
+        try {
+          output = await runCommand(["delete", matched.selector, "--json"], {
+            signal: context.signal,
+            timeoutMs: 5 * 60 * 1000,
+          });
+        } catch (error) {
+          const message = extractWfErrorMessage(error);
+          if (
+            message.startsWith("Cannot delete ") &&
+            message.includes("Blockers:")
+          ) {
+            return {
+              status: "blocked" as const,
+              selector: matched.selector,
+              path: matched.path,
+              blockers: [message],
+            };
+          }
+          throw new Error(message);
+        }
+
+        parseEnvelope(
+          extractJsonEnvelope(output),
+          z.object({
+            action: z.literal("deleted"),
+            selector: z.string().min(1),
+            path: z.string().startsWith("/"),
+          }),
+        );
+        return {
+          status: "deleted" as const,
+          selector: matched.selector,
+          path: matched.path,
+          blockers: [],
         };
       } finally {
         cleanupRunning = false;

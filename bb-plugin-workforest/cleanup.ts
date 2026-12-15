@@ -1,20 +1,32 @@
+import { posix } from "node:path";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
+  type CleanupEntryStatus,
   type CleanupHistoryItem,
+  type CleanupKind,
   type CleanupQueueItem,
   type CleanupRunResult,
   type CleanupSettings,
   type CleanupStatus,
+  type Entry,
+  type Inventory,
   type ReviewWorktree,
   hostContract,
 } from "./contracts.js";
-import { isWithin } from "./workforest.js";
+import { isProtectedChangeName, isWithin } from "./workforest.js";
 
+const ALL_CLEANUP_KINDS: readonly CleanupKind[] = [
+  "review",
+  "worktree",
+  "workspace",
+];
 const BACKOFF_MINUTES = [5, 15, 60, 360] as const;
+const BLOCKED_RETRY_MINUTES = [60, 360] as const;
 const MAX_ATTEMPTS = 10;
 const MAX_HISTORY_ROWS = 200;
-const REVIEW_CACHE_TTL_MS = 10_000;
+const DISCOVERY_CACHE_TTL_MS = 10_000;
 const DELETE_REVIEW_TIMEOUT_MS = 5 * 60 * 1000;
+const DELETE_ENTRY_TIMEOUT_MS = 6 * 60 * 1000;
 const THREAD_PAGE_SIZE = 500;
 
 function createHostClient(bb: BbPluginApi) {
@@ -33,7 +45,7 @@ interface ThreadLike {
 interface QueueRow {
   host_id: string;
   path: string;
-  kind: "review";
+  kind: CleanupKind;
   selector: string;
   source: string;
   due_at: number;
@@ -47,15 +59,21 @@ interface HistoryRow {
   id: number;
   host_id: string;
   path: string;
-  kind: "review";
+  kind: CleanupKind;
   selector: string;
   outcome: string;
   detail: string | null;
   finished_at: number;
 }
 
+interface ProtectedState {
+  livePaths: string[];
+  projectSources: string[];
+}
+
 export interface CleanupOptions {
   now?: () => number;
+  onMutated?: (hostId: string) => void;
 }
 
 export interface CleanupRunOptions {
@@ -64,6 +82,8 @@ export interface CleanupRunOptions {
   allUnused?: boolean;
   /** Process queued items even if their grace window has not elapsed yet. */
   forceDue?: boolean;
+  kinds?: readonly CleanupKind[];
+  selector?: string;
 }
 
 function normalizePath(path: string): string {
@@ -72,10 +92,18 @@ function normalizePath(path: string): string {
   return trimmed.replace(/\/+$/u, "");
 }
 
-function pathsOverlap(left: string, right: string): boolean {
-  const a = normalizePath(left);
-  const b = normalizePath(right);
-  return isWithin(a, b) || isWithin(b, a);
+function entryCleanupKind(
+  entry: Pick<Entry, "type">,
+): "worktree" | "workspace" {
+  return entry.type === "worktree" ? "worktree" : "workspace";
+}
+
+function siblingTasksRoot(entry: Pick<Entry, "path" | "changeName">): string {
+  return posix.join(
+    posix.dirname(normalizePath(entry.path)),
+    "_tasks",
+    entry.changeName,
+  );
 }
 
 function mapQueueRow(row: QueueRow): CleanupQueueItem {
@@ -156,6 +184,10 @@ export function registerCleanup(
     string,
     { expires: number; promise: Promise<ReviewWorktree[]> }
   >();
+  const inventoryCache = new Map<
+    string,
+    { expires: number; promise: Promise<Inventory> }
+  >();
   const hostLocks = new Map<string, Promise<unknown>>();
 
   function withHostLock<T>(hostId: string, fn: () => Promise<T>): Promise<T> {
@@ -173,15 +205,20 @@ export function registerCleanup(
     return next;
   }
 
-  function invalidateReviews(hostId: string) {
+  function invalidateHostCaches(hostId: string) {
     reviewCache.delete(hostId);
+    inventoryCache.delete(hostId);
+    options.onMutated?.(hostId);
   }
 
   async function cachedReviews(hostId: string): Promise<ReviewWorktree[]> {
     const cached = reviewCache.get(hostId);
     if (cached && cached.expires > now()) return cached.promise;
     const promise = host.call("reviews", null, { hostId });
-    reviewCache.set(hostId, { expires: now() + REVIEW_CACHE_TTL_MS, promise });
+    reviewCache.set(hostId, {
+      expires: now() + DISCOVERY_CACHE_TTL_MS,
+      promise,
+    });
     try {
       return await promise;
     } catch (error) {
@@ -190,10 +227,26 @@ export function registerCleanup(
     }
   }
 
+  async function cachedInventory(hostId: string): Promise<Inventory> {
+    const cached = inventoryCache.get(hostId);
+    if (cached && cached.expires > now()) return cached.promise;
+    const promise = host.call("inventory", null, { hostId });
+    inventoryCache.set(hostId, {
+      expires: now() + DISCOVERY_CACHE_TTL_MS,
+      promise,
+    });
+    try {
+      return await promise;
+    } catch (error) {
+      inventoryCache.delete(hostId);
+      throw error;
+    }
+  }
+
   function recordHistory(entry: {
     hostId: string;
     path: string;
-    kind: "review";
+    kind: CleanupKind;
     selector: string;
     outcome: string;
     detail?: string | null;
@@ -253,6 +306,23 @@ export function registerCleanup(
     );
   }
 
+  async function matchWorkforestEntry(
+    hostId: string,
+    envPath: string,
+  ): Promise<Entry | null> {
+    const inv = await cachedInventory(hostId);
+    const normalized = normalizePath(envPath);
+    const entries = [...inv.repositories, ...inv.workspaces].sort(
+      (a, b) => b.path.length - a.path.length,
+    );
+    const matched =
+      entries.find((entry) =>
+        isWithin(normalized, normalizePath(entry.path)),
+      ) ?? null;
+    if (!matched || isProtectedChangeName(matched.changeName)) return null;
+    return matched;
+  }
+
   function cancelQueuedPath(hostId: string, path: string) {
     db.prepare(`DELETE FROM cleanup_queue WHERE host_id = ? AND path = ?`).run(
       hostId,
@@ -260,24 +330,35 @@ export function registerCleanup(
     );
   }
 
+  function clearPathTracking(hostId: string, path: string) {
+    const normalized = normalizePath(path);
+    db.prepare(`DELETE FROM cleanup_queue WHERE host_id = ? AND path = ?`).run(
+      hostId,
+      normalized,
+    );
+    db.prepare(
+      `DELETE FROM cleanup_tracked_paths WHERE host_id = ? AND path = ?`,
+    ).run(hostId, normalized);
+  }
+
   function upsertTrackedPath(
     hostId: string,
     path: string,
     threadId: string,
-    kind: "review",
+    kind: CleanupKind,
   ) {
     db.prepare(
       `INSERT INTO cleanup_tracked_paths (host_id, path, thread_id, kind, last_seen_at)
        VALUES (?, ?, ?, ?, ?)
        ON CONFLICT (host_id, path, thread_id)
-       DO UPDATE SET last_seen_at = excluded.last_seen_at`,
+       DO UPDATE SET kind = excluded.kind, last_seen_at = excluded.last_seen_at`,
     ).run(hostId, normalizePath(path), threadId, kind, now());
   }
 
   function enqueueCleanup(entry: {
     hostId: string;
     path: string;
-    kind: "review";
+    kind: CleanupKind;
     selector: string;
     source: string;
     dueAt: number;
@@ -288,11 +369,13 @@ export function registerCleanup(
       `INSERT INTO cleanup_queue (host_id, path, kind, selector, source, due_at, attempts, last_error, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)
        ON CONFLICT (host_id, path) DO UPDATE SET
+         kind = excluded.kind,
          selector = excluded.selector,
          source = excluded.source,
          due_at = MAX(cleanup_queue.due_at, excluded.due_at),
          attempts = 0,
          last_error = NULL,
+         created_at = excluded.created_at,
          updated_at = excluded.updated_at`,
     ).run(
       entry.hostId,
@@ -309,26 +392,54 @@ export function registerCleanup(
   async function observeThread(
     thread: ThreadLike,
     options: { cancelQueueIfLive: boolean },
-  ): Promise<{ hostId: string; review: ReviewWorktree }[]> {
+  ): Promise<{ hostId: string; path: string; kind: CleanupKind }[]> {
     const envs = await threadEnvironments(thread);
-    const matched: { hostId: string; review: ReviewWorktree }[] = [];
+    const matched: { hostId: string; path: string; kind: CleanupKind }[] = [];
     for (const env of envs) {
       let review: ReviewWorktree | null = null;
       try {
         review = await matchReviewWorktree(env.hostId, env.path);
       } catch {
+        review = null;
+      }
+      if (review) {
+        upsertTrackedPath(env.hostId, review.path, thread.id, "review");
+        if (
+          options.cancelQueueIfLive &&
+          !thread.archivedAt &&
+          !thread.deletedAt
+        ) {
+          cancelQueuedPath(env.hostId, review.path);
+        }
+        matched.push({
+          hostId: env.hostId,
+          path: normalizePath(review.path),
+          kind: "review",
+        });
         continue;
       }
-      if (!review) continue;
-      upsertTrackedPath(env.hostId, review.path, thread.id, "review");
+
+      let entry: Entry | null = null;
+      try {
+        entry = await matchWorkforestEntry(env.hostId, env.path);
+      } catch {
+        entry = null;
+      }
+      if (!entry) continue;
+      const kind = entryCleanupKind(entry);
+      upsertTrackedPath(env.hostId, entry.path, thread.id, kind);
       if (
         options.cancelQueueIfLive &&
         !thread.archivedAt &&
         !thread.deletedAt
       ) {
-        cancelQueuedPath(env.hostId, review.path);
+        cancelQueuedPath(env.hostId, entry.path);
       }
-      matched.push({ hostId: env.hostId, review });
+      matched.push({
+        hostId: env.hostId,
+        path: normalizePath(entry.path),
+        kind,
+      });
     }
     return matched;
   }
@@ -355,26 +466,31 @@ export function registerCleanup(
   ): Promise<void> {
     const observed = await observeThread(thread, { cancelQueueIfLive: false });
     const settings = await getSettings();
-    if (!settings.autoCleanupReviewsOnArchive) return;
+    if (
+      !settings.autoCleanupReviewsOnArchive &&
+      !settings.autoCleanupWorkspacesOnArchive
+    ) {
+      return;
+    }
 
-    const candidates = new Map<string, { hostId: string; path: string }>();
+    const candidates = new Map<
+      string,
+      { hostId: string; path: string; kind: CleanupKind }
+    >();
     for (const item of observed) {
-      const normalized = normalizePath(item.review.path);
-      candidates.set(`${item.hostId}\0${normalized}`, {
-        hostId: item.hostId,
-        path: normalized,
-      });
+      candidates.set(`${item.hostId}\0${item.path}`, item);
     }
     const tracked = db
       .prepare(
-        `SELECT host_id, path FROM cleanup_tracked_paths WHERE thread_id = ? AND kind = 'review'`,
+        `SELECT host_id, path, kind FROM cleanup_tracked_paths WHERE thread_id = ?`,
       )
-      .all(thread.id) as { host_id: string; path: string }[];
+      .all(thread.id) as { host_id: string; path: string; kind: CleanupKind }[];
     for (const row of tracked) {
       const normalized = normalizePath(row.path);
       candidates.set(`${row.host_id}\0${normalized}`, {
         hostId: row.host_id,
         path: normalized,
+        kind: row.kind,
       });
     }
 
@@ -385,26 +501,50 @@ export function registerCleanup(
     const dueAt = archivedBase + settings.archiveGraceMinutes * 60_000;
 
     for (const candidate of candidates.values()) {
-      let review: ReviewWorktree | null = null;
+      if (candidate.kind === "review") {
+        if (!settings.autoCleanupReviewsOnArchive) continue;
+        let review: ReviewWorktree | null = null;
+        try {
+          review = await matchReviewWorktree(candidate.hostId, candidate.path);
+        } catch {
+          continue;
+        }
+        if (!review) continue;
+        enqueueCleanup({
+          hostId: candidate.hostId,
+          path: review.path,
+          kind: "review",
+          selector: review.selector,
+          source,
+          dueAt,
+        });
+        continue;
+      }
+
+      if (!settings.autoCleanupWorkspacesOnArchive) continue;
+      let entry: Entry | null = null;
       try {
-        review = await matchReviewWorktree(candidate.hostId, candidate.path);
+        entry = await matchWorkforestEntry(candidate.hostId, candidate.path);
       } catch {
         continue;
       }
-      if (!review) continue;
+      if (!entry || entry.state !== "ready") continue;
       enqueueCleanup({
         hostId: candidate.hostId,
-        path: review.path,
-        kind: "review",
-        selector: review.selector,
+        path: entry.path,
+        kind: entryCleanupKind(entry),
+        selector: entry.selector,
         source,
         dueAt,
       });
     }
   }
 
-  async function collectProtectedPaths(hostId: string): Promise<string[]> {
-    const protectedPaths: string[] = [];
+  async function collectProtectedPaths(
+    hostId: string,
+  ): Promise<ProtectedState> {
+    const livePaths: string[] = [];
+    const projectSources: string[] = [];
 
     // 1. All unarchived, non-deleted BB threads on this host (fail closed on SDK error).
     const extraEnvIds = new Set<string>();
@@ -422,7 +562,7 @@ export function registerCleanup(
         const envPath = (thread as { environmentPath?: string | null })
           .environmentPath;
         if (typeof envPath === "string" && envPath.trim()) {
-          protectedPaths.push(normalizePath(envPath));
+          livePaths.push(normalizePath(envPath));
         }
         const workEnvIds = (
           thread as { workEnvironmentIds?: readonly string[] }
@@ -444,7 +584,7 @@ export function registerCleanup(
           typeof env.path === "string" &&
           env.path.trim()
         ) {
-          protectedPaths.push(normalizePath(env.path));
+          livePaths.push(normalizePath(env.path));
         }
       } catch {
         // Ignore missing environments.
@@ -460,7 +600,7 @@ export function registerCleanup(
           typeof source.path === "string" &&
           source.path.trim()
         ) {
-          protectedPaths.push(normalizePath(source.path));
+          projectSources.push(normalizePath(source.path));
         }
       }
     }
@@ -478,7 +618,7 @@ export function registerCleanup(
           const term = raw as { cwd?: string | null; status?: string | null };
           if (term.status === "exited" || term.status === "closed") continue;
           if (typeof term.cwd === "string" && term.cwd.trim()) {
-            protectedPaths.push(normalizePath(term.cwd));
+            livePaths.push(normalizePath(term.cwd));
           }
         }
       } catch {
@@ -486,20 +626,65 @@ export function registerCleanup(
       }
     }
 
-    return protectedPaths;
+    return { livePaths, projectSources };
   }
 
-  function isProtected(
-    reviewPath: string,
-    protectedPaths: readonly string[],
+  function isProjectSourcePinned(
+    targetPath: string,
+    state: ProtectedState,
   ): boolean {
-    return protectedPaths.some((item) => pathsOverlap(item, reviewPath));
+    const normalized = normalizePath(targetPath);
+    // Only project sources at or inside `targetPath` pin it; parent Workforest group-root
+    // projects (e.g. `<workspaces>/<template>`) must not block deleting child checkouts.
+    return state.projectSources.some((sourcePath) =>
+      isWithin(sourcePath, normalized),
+    );
+  }
+
+  function isReviewInUse(reviewPath: string, state: ProtectedState): boolean {
+    const normalized = normalizePath(reviewPath);
+    return (
+      state.livePaths.some((livePath) => isWithin(livePath, normalized)) ||
+      isProjectSourcePinned(normalized, state)
+    );
+  }
+
+  function isEntryInUse(entry: Entry, state: ProtectedState): boolean {
+    const normalized = normalizePath(entry.path);
+    if (
+      state.livePaths.some((livePath) => isWithin(livePath, normalized)) ||
+      isProjectSourcePinned(normalized, state)
+    ) {
+      return true;
+    }
+    // Single-repository nested task lanes live beside their parent under `<repo>/_tasks/<change>`.
+    if (entry.type === "worktree") {
+      const tasksRoot = siblingTasksRoot(entry);
+      return (
+        state.livePaths.some((livePath) => isWithin(livePath, tasksRoot)) ||
+        state.projectSources.some((sourcePath) =>
+          isWithin(sourcePath, tasksRoot),
+        )
+      );
+    }
+    return false;
+  }
+
+  function entryProtectedReason(
+    entry: Entry,
+    state: ProtectedState,
+  ): CleanupEntryStatus["protectedReason"] {
+    if (isProtectedChangeName(entry.changeName)) return "default-branch";
+    if (entry.state !== "ready") return "stale";
+    if (isProjectSourcePinned(entry.path, state)) return "project-source";
+    return null;
   }
 
   async function status(hostId: string): Promise<CleanupStatus> {
-    const [settings, reviews, protectedPaths] = await Promise.all([
+    const [settings, reviews, inv, protectedState] = await Promise.all([
       getSettings(),
       host.call("reviews", null, { hostId }),
+      host.call("inventory", null, { hostId }),
       collectProtectedPaths(hostId),
     ]);
     const queueRows = db
@@ -512,17 +697,38 @@ export function registerCleanup(
         `SELECT * FROM cleanup_history WHERE host_id = ? ORDER BY id DESC LIMIT 20`,
       )
       .all(hostId) as HistoryRow[];
-    const queuedByPath = new Map(
-      queueRows.map((row) => [normalizePath(row.path), row.due_at]),
+    const queueByPath = new Map(
+      queueRows.map((row) => [normalizePath(row.path), row]),
+    );
+    const allEntries = [...inv.repositories, ...inv.workspaces].sort(
+      (a, b) => b.modifiedAtMs - a.modifiedAtMs,
     );
     return {
       hostId,
       settings,
       reviews: reviews.map((review) => ({
         ...review,
-        inUse: isProtected(review.path, protectedPaths),
-        queuedDueAt: queuedByPath.get(normalizePath(review.path)) ?? null,
+        inUse: isReviewInUse(review.path, protectedState),
+        queuedDueAt:
+          queueByPath.get(normalizePath(review.path))?.due_at ?? null,
       })),
+      entries: allEntries.map((entry) => {
+        const queued = queueByPath.get(normalizePath(entry.path));
+        return {
+          selector: entry.selector,
+          kind: entryCleanupKind(entry),
+          type: entry.type,
+          groupName: entry.groupName,
+          changeName: entry.changeName,
+          path: entry.path,
+          state: entry.state,
+          modifiedAtMs: entry.modifiedAtMs,
+          inUse: isEntryInUse(entry, protectedState),
+          protectedReason: entryProtectedReason(entry, protectedState),
+          queuedDueAt: queued?.due_at ?? null,
+          lastBlocker: queued?.last_error ?? null,
+        };
+      }),
       queue: queueRows.map(mapQueueRow),
       history: historyRows.map(mapHistoryRow),
     };
@@ -537,78 +743,192 @@ export function registerCleanup(
       const includeOrphans = runOptions.includeOrphans === true;
       const allUnused = runOptions.allUnused === true;
       const forceDue = runOptions.forceDue === true;
+      const selectedKinds = new Set<CleanupKind>(
+        runOptions.kinds && runOptions.kinds.length > 0
+          ? runOptions.kinds
+          : ALL_CLEANUP_KINDS,
+      );
+      const selectorFilter = runOptions.selector?.trim() || null;
+      const needsReviews = selectedKinds.has("review");
+      const needsInventory =
+        selectedKinds.has("worktree") || selectedKinds.has("workspace");
       const settings = await getSettings();
 
       const result: CleanupRunResult = {
         hostId,
         dryRun,
         deleted: [],
+        blocked: [],
         skippedInUse: [],
+        skippedProtected: [],
         alreadyRemoved: [],
         errors: [],
       };
 
-      const [reviews, protectedPaths] = await Promise.all([
-        host.call("reviews", null, { hostId }),
+      const [reviews, inv, protectedState] = await Promise.all([
+        needsReviews
+          ? host.call("reviews", null, { hostId })
+          : Promise.resolve<ReviewWorktree[]>([]),
+        needsInventory
+          ? host.call("inventory", null, { hostId })
+          : Promise.resolve<Inventory>({ workspaces: [], repositories: [] }),
         collectProtectedPaths(hostId),
       ]);
       const reviewByPath = new Map(
         reviews.map((review) => [normalizePath(review.path), review]),
       );
+      const allEntries = [...inv.repositories, ...inv.workspaces];
+      const entryByPath = new Map(
+        allEntries.map((entry) => [normalizePath(entry.path), entry]),
+      );
       const handledPaths = new Set<string>();
       const currentTs = now();
 
-      // 1. Process queued post-archive review worktrees.
-      const queueRows = (
+      // 1. Process queued post-archive checkouts.
+      const rawQueueRows = (
         forceDue
           ? db
               .prepare(
-                `SELECT * FROM cleanup_queue WHERE host_id = ? AND kind = 'review' ORDER BY due_at ASC`,
+                `SELECT * FROM cleanup_queue WHERE host_id = ? ORDER BY due_at ASC`,
               )
               .all(hostId)
           : db
               .prepare(
-                `SELECT * FROM cleanup_queue WHERE host_id = ? AND kind = 'review' AND due_at <= ? ORDER BY due_at ASC`,
+                `SELECT * FROM cleanup_queue WHERE host_id = ? AND due_at <= ? ORDER BY due_at ASC`,
               )
               .all(hostId, currentTs)
       ) as QueueRow[];
+      const queueRows = rawQueueRows.filter(
+        (row) =>
+          selectedKinds.has(row.kind) &&
+          (!selectorFilter || row.selector === selectorFilter),
+      );
 
       let mutated = false;
       for (const row of queueRows) {
         const path = normalizePath(row.path);
         handledPaths.add(path);
 
-        if (isProtected(path, protectedPaths)) {
-          result.skippedInUse.push({ selector: row.selector, path });
-          if (!dryRun) {
-            db.prepare(
-              `DELETE FROM cleanup_queue WHERE host_id = ? AND path = ?`,
-            ).run(hostId, path);
-            recordHistory({
-              hostId,
-              path,
+        if (row.kind === "review") {
+          if (isReviewInUse(path, protectedState)) {
+            result.skippedInUse.push({
               kind: "review",
               selector: row.selector,
-              outcome: "skipped-in-use",
+              path,
             });
+            if (!dryRun) {
+              cancelQueuedPath(hostId, path);
+              recordHistory({
+                hostId,
+                path,
+                kind: "review",
+                selector: row.selector,
+                outcome: "skipped-in-use",
+              });
+            }
+            continue;
+          }
+
+          const liveReview = reviewByPath.get(path);
+          if (!liveReview) {
+            result.alreadyRemoved.push({
+              kind: "review",
+              selector: row.selector,
+              path,
+            });
+            if (!dryRun) {
+              clearPathTracking(hostId, path);
+              recordHistory({
+                hostId,
+                path,
+                kind: "review",
+                selector: row.selector,
+                outcome: "already-removed",
+              });
+            }
+            continue;
+          }
+
+          try {
+            const outcome = await host.call(
+              "deleteReview",
+              { path: liveReview.path, ...(dryRun ? { dryRun: true } : {}) },
+              { hostId, timeoutMs: DELETE_REVIEW_TIMEOUT_MS },
+            );
+            if (outcome.status === "already-removed") {
+              result.alreadyRemoved.push({
+                kind: "review",
+                selector: liveReview.selector,
+                path,
+              });
+              if (!dryRun) {
+                clearPathTracking(hostId, path);
+                recordHistory({
+                  hostId,
+                  path,
+                  kind: "review",
+                  selector: liveReview.selector,
+                  outcome: "already-removed",
+                });
+              }
+            } else {
+              result.deleted.push({
+                kind: "review",
+                selector: liveReview.selector,
+                path,
+                source: row.source,
+              });
+              if (!dryRun) {
+                mutated = true;
+                clearPathTracking(hostId, path);
+                recordHistory({
+                  hostId,
+                  path,
+                  kind: "review",
+                  selector: liveReview.selector,
+                  outcome: "deleted",
+                  detail: row.source,
+                });
+              }
+            }
+          } catch (error) {
+            const message =
+              error instanceof Error ? error.message : String(error);
+            result.errors.push({
+              kind: "review",
+              selector: liveReview.selector,
+              path,
+              error: message,
+            });
+            if (!dryRun) {
+              recordTransientFailure(
+                hostId,
+                path,
+                "review",
+                liveReview.selector,
+                row.attempts,
+                message,
+                currentTs,
+              );
+            }
           }
           continue;
         }
 
-        const liveReview = reviewByPath.get(path);
-        if (!liveReview) {
-          result.alreadyRemoved.push({ selector: row.selector, path });
+        // Top-level worktree or workspace.
+        const liveEntry = entryByPath.get(path);
+        if (!liveEntry) {
+          result.alreadyRemoved.push({
+            kind: row.kind,
+            selector: row.selector,
+            path,
+          });
           if (!dryRun) {
-            db.prepare(
-              `DELETE FROM cleanup_queue WHERE host_id = ? AND path = ?`,
-            ).run(hostId, path);
-            db.prepare(
-              `DELETE FROM cleanup_tracked_paths WHERE host_id = ? AND path = ?`,
-            ).run(hostId, path);
+            clearPathTracking(hostId, path);
             recordHistory({
               hostId,
               path,
-              kind: "review",
+              kind: row.kind,
               selector: row.selector,
               outcome: "already-removed",
             });
@@ -616,51 +936,150 @@ export function registerCleanup(
           continue;
         }
 
+        const kind = entryCleanupKind(liveEntry);
+        if (isProtectedChangeName(liveEntry.changeName)) {
+          result.skippedProtected.push({
+            kind,
+            selector: liveEntry.selector,
+            path,
+            reason: "default-branch",
+          });
+          if (!dryRun) {
+            cancelQueuedPath(hostId, path);
+            recordHistory({
+              hostId,
+              path,
+              kind,
+              selector: liveEntry.selector,
+              outcome: "skipped-protected",
+              detail: "default-branch",
+            });
+          }
+          continue;
+        }
+
+        if (isEntryInUse(liveEntry, protectedState)) {
+          result.skippedInUse.push({
+            kind,
+            selector: liveEntry.selector,
+            path,
+          });
+          if (!dryRun) {
+            cancelQueuedPath(hostId, path);
+            recordHistory({
+              hostId,
+              path,
+              kind,
+              selector: liveEntry.selector,
+              outcome: "skipped-in-use",
+            });
+          }
+          continue;
+        }
+
         try {
           const outcome = await host.call(
-            "deleteReview",
-            { path: liveReview.path, ...(dryRun ? { dryRun: true } : {}) },
-            { hostId, timeoutMs: DELETE_REVIEW_TIMEOUT_MS },
+            "deleteEntry",
+            {
+              selector: liveEntry.selector,
+              path: liveEntry.path,
+              ...(dryRun ? { dryRun: true } : {}),
+            },
+            { hostId, timeoutMs: DELETE_ENTRY_TIMEOUT_MS },
           );
           if (outcome.status === "already-removed") {
             result.alreadyRemoved.push({
-              selector: liveReview.selector,
+              kind,
+              selector: liveEntry.selector,
               path,
             });
             if (!dryRun) {
-              db.prepare(
-                `DELETE FROM cleanup_queue WHERE host_id = ? AND path = ?`,
-              ).run(hostId, path);
-              db.prepare(
-                `DELETE FROM cleanup_tracked_paths WHERE host_id = ? AND path = ?`,
-              ).run(hostId, path);
+              clearPathTracking(hostId, path);
               recordHistory({
                 hostId,
                 path,
-                kind: "review",
-                selector: liveReview.selector,
+                kind,
+                selector: liveEntry.selector,
                 outcome: "already-removed",
               });
             }
+          } else if (outcome.status === "protected") {
+            result.skippedProtected.push({
+              kind,
+              selector: liveEntry.selector,
+              path,
+              reason: "default-branch",
+            });
+            if (!dryRun) {
+              cancelQueuedPath(hostId, path);
+              recordHistory({
+                hostId,
+                path,
+                kind,
+                selector: liveEntry.selector,
+                outcome: "skipped-protected",
+                detail: outcome.blockers.join("; ") || "default-branch",
+              });
+            }
+          } else if (outcome.status === "blocked") {
+            result.blocked.push({
+              kind,
+              selector: liveEntry.selector,
+              path,
+              blockers: outcome.blockers,
+            });
+            if (!dryRun) {
+              const detail =
+                outcome.blockers.join("; ") ||
+                "Blocked by Workforest delete safety checks";
+              const retryWindowMs = settings.retryUnmergedDays * 86_400_000;
+              if (
+                retryWindowMs <= 0 ||
+                currentTs - row.created_at >= retryWindowMs
+              ) {
+                cancelQueuedPath(hostId, path);
+                recordHistory({
+                  hostId,
+                  path,
+                  kind,
+                  selector: liveEntry.selector,
+                  outcome: retryWindowMs <= 0 ? "blocked" : "expired-blocked",
+                  detail,
+                });
+              } else {
+                const retryMinutes =
+                  BLOCKED_RETRY_MINUTES[
+                    Math.min(row.attempts, BLOCKED_RETRY_MINUTES.length - 1)
+                  ]!;
+                db.prepare(
+                  `UPDATE cleanup_queue
+                   SET attempts = ?, last_error = ?, due_at = ?, updated_at = ?
+                   WHERE host_id = ? AND path = ?`,
+                ).run(
+                  row.attempts + 1,
+                  detail,
+                  currentTs + retryMinutes * 60_000,
+                  currentTs,
+                  hostId,
+                  path,
+                );
+              }
+            }
           } else {
             result.deleted.push({
-              selector: liveReview.selector,
+              kind,
+              selector: liveEntry.selector,
               path,
               source: row.source,
             });
             if (!dryRun) {
               mutated = true;
-              db.prepare(
-                `DELETE FROM cleanup_queue WHERE host_id = ? AND path = ?`,
-              ).run(hostId, path);
-              db.prepare(
-                `DELETE FROM cleanup_tracked_paths WHERE host_id = ? AND path = ?`,
-              ).run(hostId, path);
+              clearPathTracking(hostId, path);
               recordHistory({
                 hostId,
                 path,
-                kind: "review",
-                selector: liveReview.selector,
+                kind,
+                selector: liveEntry.selector,
                 outcome: "deleted",
                 detail: row.source,
               });
@@ -670,120 +1089,257 @@ export function registerCleanup(
           const message =
             error instanceof Error ? error.message : String(error);
           result.errors.push({
-            selector: liveReview.selector,
+            kind,
+            selector: liveEntry.selector,
             path,
             error: message,
           });
           if (!dryRun) {
-            const nextAttempts = row.attempts + 1;
-            if (nextAttempts >= MAX_ATTEMPTS) {
-              db.prepare(
-                `DELETE FROM cleanup_queue WHERE host_id = ? AND path = ?`,
-              ).run(hostId, path);
-              recordHistory({
-                hostId,
-                path,
-                kind: "review",
-                selector: liveReview.selector,
-                outcome: "failed",
-                detail: message,
-              });
-            } else {
-              const backoffMinutes =
-                BACKOFF_MINUTES[
-                  Math.min(nextAttempts - 1, BACKOFF_MINUTES.length - 1)
-                ]!;
-              db.prepare(
-                `UPDATE cleanup_queue
-                 SET attempts = ?, last_error = ?, due_at = ?, updated_at = ?
-                 WHERE host_id = ? AND path = ?`,
-              ).run(
-                nextAttempts,
-                message,
-                currentTs + backoffMinutes * 60_000,
-                currentTs,
-                hostId,
-                path,
-              );
-            }
+            recordTransientFailure(
+              hostId,
+              path,
+              kind,
+              liveEntry.selector,
+              row.attempts,
+              message,
+              currentTs,
+            );
           }
         }
       }
 
-      // 2. Optional orphan sweep for unreferenced review worktrees not already in the due queue.
+      // 2. Optional orphan sweep for unreferenced checkouts not already in the due queue.
       if (includeOrphans || allUnused) {
-        const minAgeMs = settings.reviewOrphanMinAgeDays * 86_400_000;
-        for (const review of reviews) {
-          const path = normalizePath(review.path);
-          if (handledPaths.has(path)) continue;
-          if (isProtected(path, protectedPaths)) {
-            result.skippedInUse.push({ selector: review.selector, path });
-            continue;
-          }
-          if (!allUnused && currentTs - review.createdAtMs < minAgeMs) {
-            continue;
-          }
-          try {
-            const outcome = await host.call(
-              "deleteReview",
-              { path: review.path, ...(dryRun ? { dryRun: true } : {}) },
-              { hostId, timeoutMs: DELETE_REVIEW_TIMEOUT_MS },
-            );
-            if (outcome.status === "already-removed") {
-              result.alreadyRemoved.push({ selector: review.selector, path });
-            } else {
-              const source = allUnused ? "manual-sweep" : "orphan-sweep";
-              result.deleted.push({
+        if (needsReviews) {
+          const minAgeMs = settings.reviewOrphanMinAgeDays * 86_400_000;
+          for (const review of reviews) {
+            if (selectorFilter && review.selector !== selectorFilter) continue;
+            const path = normalizePath(review.path);
+            if (handledPaths.has(path)) continue;
+            if (isReviewInUse(path, protectedState)) {
+              result.skippedInUse.push({
+                kind: "review",
                 selector: review.selector,
                 path,
-                source,
               });
-              if (!dryRun) {
-                mutated = true;
-                db.prepare(
-                  `DELETE FROM cleanup_queue WHERE host_id = ? AND path = ?`,
-                ).run(hostId, path);
-                db.prepare(
-                  `DELETE FROM cleanup_tracked_paths WHERE host_id = ? AND path = ?`,
-                ).run(hostId, path);
-                recordHistory({
-                  hostId,
-                  path,
+              continue;
+            }
+            if (!allUnused && currentTs - review.createdAtMs < minAgeMs) {
+              continue;
+            }
+            try {
+              const outcome = await host.call(
+                "deleteReview",
+                { path: review.path, ...(dryRun ? { dryRun: true } : {}) },
+                { hostId, timeoutMs: DELETE_REVIEW_TIMEOUT_MS },
+              );
+              if (outcome.status === "already-removed") {
+                result.alreadyRemoved.push({
                   kind: "review",
                   selector: review.selector,
-                  outcome: "deleted",
-                  detail: source,
+                  path,
                 });
+              } else {
+                const source = allUnused ? "manual-sweep" : "orphan-sweep";
+                result.deleted.push({
+                  kind: "review",
+                  selector: review.selector,
+                  path,
+                  source,
+                });
+                if (!dryRun) {
+                  mutated = true;
+                  clearPathTracking(hostId, path);
+                  recordHistory({
+                    hostId,
+                    path,
+                    kind: "review",
+                    selector: review.selector,
+                    outcome: "deleted",
+                    detail: source,
+                  });
+                }
               }
+            } catch (error) {
+              const message =
+                error instanceof Error ? error.message : String(error);
+              result.errors.push({
+                kind: "review",
+                selector: review.selector,
+                path,
+                error: message,
+              });
             }
-          } catch (error) {
-            const message =
-              error instanceof Error ? error.message : String(error);
-            result.errors.push({
-              selector: review.selector,
-              path,
-              error: message,
-            });
+          }
+        }
+
+        if (needsInventory) {
+          const minAgeMs = settings.workspaceOrphanMinAgeDays * 86_400_000;
+          for (const entry of allEntries) {
+            const kind = entryCleanupKind(entry);
+            if (!selectedKinds.has(kind)) continue;
+            if (selectorFilter && entry.selector !== selectorFilter) continue;
+            const path = normalizePath(entry.path);
+            if (handledPaths.has(path)) continue;
+
+            if (isProtectedChangeName(entry.changeName)) {
+              result.skippedProtected.push({
+                kind,
+                selector: entry.selector,
+                path,
+                reason: "default-branch",
+              });
+              continue;
+            }
+            if (entry.state !== "ready") {
+              result.skippedProtected.push({
+                kind,
+                selector: entry.selector,
+                path,
+                reason: "stale",
+              });
+              continue;
+            }
+            if (isEntryInUse(entry, protectedState)) {
+              result.skippedInUse.push({
+                kind,
+                selector: entry.selector,
+                path,
+              });
+              continue;
+            }
+            if (!allUnused && currentTs - entry.modifiedAtMs < minAgeMs) {
+              continue;
+            }
+
+            try {
+              const outcome = await host.call(
+                "deleteEntry",
+                {
+                  selector: entry.selector,
+                  path: entry.path,
+                  ...(dryRun ? { dryRun: true } : {}),
+                },
+                { hostId, timeoutMs: DELETE_ENTRY_TIMEOUT_MS },
+              );
+              if (outcome.status === "already-removed") {
+                result.alreadyRemoved.push({
+                  kind,
+                  selector: entry.selector,
+                  path,
+                });
+              } else if (outcome.status === "protected") {
+                result.skippedProtected.push({
+                  kind,
+                  selector: entry.selector,
+                  path,
+                  reason: "default-branch",
+                });
+              } else if (outcome.status === "blocked") {
+                result.blocked.push({
+                  kind,
+                  selector: entry.selector,
+                  path,
+                  blockers: outcome.blockers,
+                });
+              } else {
+                const source = allUnused ? "manual-sweep" : "orphan-sweep";
+                result.deleted.push({
+                  kind,
+                  selector: entry.selector,
+                  path,
+                  source,
+                });
+                if (!dryRun) {
+                  mutated = true;
+                  clearPathTracking(hostId, path);
+                  recordHistory({
+                    hostId,
+                    path,
+                    kind,
+                    selector: entry.selector,
+                    outcome: "deleted",
+                    detail: source,
+                  });
+                }
+              }
+            } catch (error) {
+              const message =
+                error instanceof Error ? error.message : String(error);
+              result.errors.push({
+                kind,
+                selector: entry.selector,
+                path,
+                error: message,
+              });
+            }
           }
         }
       }
 
       if (mutated) {
-        invalidateReviews(hostId);
+        invalidateHostCaches(hostId);
         bb.realtime.publish("changed", { hostId });
       }
       return result;
     });
   }
 
+  function recordTransientFailure(
+    hostId: string,
+    path: string,
+    kind: CleanupKind,
+    selector: string,
+    previousAttempts: number,
+    message: string,
+    currentTs: number,
+  ) {
+    const nextAttempts = previousAttempts + 1;
+    if (nextAttempts >= MAX_ATTEMPTS) {
+      cancelQueuedPath(hostId, path);
+      recordHistory({
+        hostId,
+        path,
+        kind,
+        selector,
+        outcome: "failed",
+        detail: message,
+      });
+    } else {
+      const backoffMinutes =
+        BACKOFF_MINUTES[
+          Math.min(nextAttempts - 1, BACKOFF_MINUTES.length - 1)
+        ]!;
+      db.prepare(
+        `UPDATE cleanup_queue
+         SET attempts = ?, last_error = ?, due_at = ?, updated_at = ?
+         WHERE host_id = ? AND path = ?`,
+      ).run(
+        nextAttempts,
+        message,
+        currentTs + backoffMinutes * 60_000,
+        currentTs,
+        hostId,
+        path,
+      );
+    }
+  }
+
   async function sweepDueQueues(): Promise<void> {
     const settings = await getSettings();
-    if (!settings.autoCleanupReviewsOnArchive) return;
+    const enabledKinds: CleanupKind[] = [];
+    if (settings.autoCleanupReviewsOnArchive) enabledKinds.push("review");
+    if (settings.autoCleanupWorkspacesOnArchive) {
+      enabledKinds.push("worktree", "workspace");
+    }
+    if (enabledKinds.length === 0) return;
+
+    const placeholders = enabledKinds.map(() => "?").join(", ");
     const dueHosts = db
       .prepare(
-        `SELECT DISTINCT host_id FROM cleanup_queue WHERE kind = 'review' AND due_at <= ?`,
+        `SELECT DISTINCT host_id FROM cleanup_queue WHERE due_at <= ? AND kind IN (${placeholders})`,
       )
-      .all(now()) as { host_id: string }[];
+      .all(now(), ...enabledKinds) as { host_id: string }[];
     if (dueHosts.length === 0) return;
 
     const hosts = await bb.sdk.hosts.list();
@@ -793,10 +1349,10 @@ export function registerCleanup(
     for (const row of dueHosts) {
       if (!connected.has(row.host_id)) continue;
       try {
-        await runForHost(row.host_id);
+        await runForHost(row.host_id, { kinds: enabledKinds });
       } catch (error) {
         bb.log.warn(
-          `Workforest review cleanup failed on ${row.host_id}: ${error instanceof Error ? error.message : String(error)}`,
+          `Workforest cleanup failed on ${row.host_id}: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
     }
@@ -804,16 +1360,25 @@ export function registerCleanup(
 
   async function sweepOrphans(): Promise<void> {
     const settings = await getSettings();
-    if (settings.reviewOrphanSweepMode !== "auto") return;
+    const autoKinds: CleanupKind[] = [];
+    if (settings.reviewOrphanSweepMode === "auto") autoKinds.push("review");
+    if (settings.workspaceOrphanSweepMode === "auto") {
+      autoKinds.push("worktree", "workspace");
+    }
+    if (autoKinds.length === 0) return;
+
     const hosts = await bb.sdk.hosts.list();
     for (const candidate of hosts) {
       if (candidate.status !== "connected") continue;
       if ((candidate as { type?: string }).type === "ephemeral") continue;
       try {
-        await runForHost(candidate.id, { includeOrphans: true });
+        await runForHost(candidate.id, {
+          includeOrphans: true,
+          kinds: autoKinds,
+        });
       } catch (error) {
         bb.log.warn(
-          `Workforest review orphan sweep failed on ${candidate.id}: ${error instanceof Error ? error.message : String(error)}`,
+          `Workforest orphan sweep failed on ${candidate.id}: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
     }
@@ -850,10 +1415,10 @@ export function registerCleanup(
     );
   });
 
-  bb.background.schedule("review-cleanup-queue", "*/5 * * * *", () =>
+  bb.background.schedule("cleanup-queue", "*/5 * * * *", () =>
     sweepDueQueues(),
   );
-  bb.background.schedule("review-orphan-sweep", "17 3 * * *", () =>
+  bb.background.schedule("cleanup-orphan-sweep", "17 3 * * *", () =>
     sweepOrphans(),
   );
 
