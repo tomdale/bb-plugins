@@ -18,6 +18,7 @@ import {
 import {
   isPathInside,
   matchModel,
+  normalizeDirectoryPath,
   reconcilePermission,
   reconcileServiceTier,
   resolveProviderRef,
@@ -1252,31 +1253,12 @@ export class Subagents {
       throw new Error("Worktrees need a Git checkout; pass directory for a member repository.");
     }
 
-    // Verify a directory-routed worker isn't sitting in a different Git repository from the project's worktree source.
-    if (anchor.managed === false && !anchor.isWorktree && anchor.path) {
-      try {
-        const project = (await this.bb.sdk.projects.get({ projectId: owner.projectId })) as unknown as {
-          path?: string | null;
-          checkoutPath?: string | null;
-          checkouts?: readonly { hostId?: string; path?: string | null }[];
-        };
-        const projectHostPath =
-          project.checkouts?.find(c => c.hostId === anchor.hostId)?.path ??
-          project.checkoutPath ??
-          project.path ??
-          null;
-        const normAnchor = anchor.path.replace(/[\\/]+$/, "");
-        const normProject = projectHostPath ? projectHostPath.replace(/[\\/]+$/, "") : null;
-        if (normProject && normAnchor !== normProject && !isPathInside(normProject, normAnchor)) {
-          throw new Error(
-            "Worktrees always branch from the project's main repository, which differs from this worker's directory. Pass a prepared checkout as directory instead.",
-          );
-        }
-      } catch (cause) {
-        if (cause instanceof Error && cause.message.includes("Worktrees always branch from the project's main repository")) {
-          throw cause;
-        }
-      }
+    if (anchor.managed === false && anchor.path) {
+      await this.assertWorktreeMatchesProjectRepo(owner, {
+        hostId: anchor.hostId,
+        path: anchor.path,
+        isWorktree: anchor.isWorktree,
+      });
     }
 
     const baseBranch = validated.baseBranch ?? anchor.branchName?.trim() ?? null;
@@ -1308,6 +1290,129 @@ export class Subagents {
       },
       warnings,
     };
+  }
+
+  /**
+   * Returns normalized path variants (raw and host-canonicalized via `hosts.directory` when available)
+   * so symlinked paths compare accurately against Git worktree entries.
+   */
+  private async pathVariants(hostId: string, rawPath: string): Promise<string[]> {
+    const normalized = normalizeDirectoryPath(rawPath);
+    const variants = [normalized];
+    const hostsDirectory = this.bb.sdk.hosts?.directory;
+    if (typeof hostsDirectory === "function") {
+      try {
+        const result = (await hostsDirectory({ hostId, path: rawPath })) as { directory?: string };
+        if (typeof result?.directory === "string" && result.directory.trim()) {
+          const canonical = normalizeDirectoryPath(result.directory);
+          if (canonical && !variants.includes(canonical)) variants.push(canonical);
+        }
+      } catch {
+        // Fall back to the normalized path when host canonicalization is unavailable.
+      }
+    }
+    return variants;
+  }
+
+  /** Lists non-BB-managed linked Git worktrees of the project's source repository on `hostId`. */
+  private async listProjectWorktrees(
+    projectId: string,
+    hostId: string,
+  ): Promise<readonly { path: string; prunable: boolean }[] | null> {
+    try {
+      const result = (await this.bb.sdk.plugins.callRpc({
+        pluginId: "environment-git-worktree",
+        method: "listExistingWorktrees",
+        input: { projectId, hostId },
+        outputSchema: { parse: (v: unknown) => v } as never,
+        signal: AbortSignal.timeout(2_000),
+      })) as { worktrees?: readonly { path?: unknown; prunable?: unknown }[] } | null;
+      if (!result || !Array.isArray(result.worktrees)) return null;
+      return result.worktrees
+        .filter(
+          (entry): entry is { path: string; prunable?: unknown } =>
+            typeof entry?.path === "string" && entry.path.trim().length > 0,
+        )
+        .map(entry => ({ path: entry.path, prunable: entry.prunable === true }));
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Verifies that an unmanaged checkout or linked worktree belongs to the project's
+   * main Git repository on the same host, because BB's `managed-worktree` provider
+   * always branches from the project's source repository rather than `anchor.path`.
+   */
+  private async assertWorktreeMatchesProjectRepo(
+    owner: { projectId: string },
+    anchor: { hostId: string; path: string; isWorktree?: boolean },
+  ): Promise<void> {
+    let project: Awaited<ReturnType<BbPluginApi["sdk"]["projects"]["get"]>>;
+    try {
+      project = await this.bb.sdk.projects.get({ projectId: owner.projectId });
+    } catch (cause) {
+      throw new Error(
+        `Could not verify the project's main repository checkout on this machine (${String(cause)}). Pass a prepared checkout as directory instead.`,
+      );
+    }
+
+    const sources = Array.isArray(project?.sources) ? project.sources : null;
+    const localSource = sources?.find(
+      source =>
+        source.type === "local_path" &&
+        source.hostId === anchor.hostId &&
+        typeof source.path === "string" &&
+        source.path.trim().length > 0,
+    );
+    if (project?.kind === "personal" || (sources !== null && !localSource)) {
+      throw new Error(
+        "Worktrees require a project repository checkout on this machine; pass a prepared checkout as directory instead.",
+      );
+    }
+    if (!localSource) {
+      throw new Error(
+        "Could not verify the project's main repository checkout on this machine; pass a prepared checkout as directory instead.",
+      );
+    }
+
+    const [anchorPaths, projectPaths] = await Promise.all([
+      this.pathVariants(anchor.hostId, anchor.path),
+      this.pathVariants(anchor.hostId, localSource.path),
+    ]);
+    const samePath = (left: readonly string[], right: readonly string[]) => left.some(p => right.includes(p));
+    const sameOrInside = (parents: readonly string[], children: readonly string[]) =>
+      parents.some(parent => children.some(child => parent === child || isPathInside(parent, child)));
+
+    if (!anchor.isWorktree) {
+      if (sameOrInside(projectPaths, anchorPaths)) return;
+      throw new Error(
+        "Worktrees always branch from the project's main repository, which differs from this thread's directory. Pass a prepared checkout as directory instead.",
+      );
+    }
+
+    // When the project's own source checkout is a linked worktree (e.g. from a bare repo),
+    // exact equality proves this thread is on the project's source repository.
+    if (samePath(projectPaths, anchorPaths)) return;
+
+    // For any other unmanaged linked worktree, ask BB's git-worktree provider (which runs
+    // `git worktree list` on the project's source repo) whether `anchor.path` belongs to it.
+    const worktrees = await this.listProjectWorktrees(owner.projectId, anchor.hostId);
+    if (worktrees === null) {
+      throw new Error(
+        "Could not verify that this thread's unmanaged worktree belongs to the project's main repository. Pass a prepared checkout as directory instead.",
+      );
+    }
+    const matchesProjectWorktree = worktrees.some(entry => {
+      if (entry.prunable) return false;
+      const entryPath = normalizeDirectoryPath(entry.path);
+      return anchorPaths.some(candidate => candidate === entryPath || isPathInside(entryPath, candidate));
+    });
+    if (!matchesProjectWorktree) {
+      throw new Error(
+        "Worktrees always branch from the project's main repository, which differs from this thread's directory. Pass a prepared checkout as directory instead.",
+      );
+    }
   }
 
   /**

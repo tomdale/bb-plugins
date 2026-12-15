@@ -2417,11 +2417,157 @@ describe("background subagents", () => {
         [...envs.values()].filter(e => !path || e.path === path) as never,
       );
       host.harness.inspection.sdk.stub("hosts.directory", async ({ path }: { path: string }) => ({ directory: path }) as never);
-      host.harness.inspection.sdk.stub("projects.get", async () => ({ id: "project", checkoutPath: "/repo/main-project" }) as never);
+      host.harness.inspection.sdk.stub("projects.get", async () => ({
+        id: "project",
+        kind: "standard",
+        name: "Main",
+        gitRemoteUrl: null,
+        sources: [
+          {
+            id: "src-1",
+            projectId: "project",
+            hostId: "host-1",
+            type: "local_path",
+            path: "/repo/main-project",
+            isDefault: true,
+            createdAt: 0,
+            updatedAt: 0,
+          },
+        ],
+        createdAt: 0,
+        updatedAt: 0,
+      }) as never);
 
       await expect(host.create("origin", "Try held dir", { directory: "/repo/held" })).rejects.toThrow(/held by another plugin/);
       await expect(host.create("origin", "Wrong repo worktree", { worktree: true })).rejects.toThrow(
         /project's main repository/,
+      );
+    });
+
+    it("guards unmanaged linked worktrees against repo mismatch while allowing same-repo manual worktrees", async () => {
+      const host = await setup();
+      let anchorEnv: Record<string, unknown> = {
+        id: "environment",
+        hostId: "host-1",
+        projectId: "project",
+        path: "/repos/other-repo/wt-feature",
+        branchName: "feature/x",
+        isGitRepo: true,
+        isWorktree: true,
+        managed: false,
+        status: "ready",
+        lifecycle: { phase: "active" },
+        hostLifecycle: "active",
+      };
+      let projectResponse: Record<string, unknown> = {
+        id: "project",
+        kind: "standard",
+        name: "Main",
+        gitRemoteUrl: null,
+        sources: [
+          {
+            id: "src-1",
+            projectId: "project",
+            hostId: "host-1",
+            type: "local_path",
+            path: "/repos/main-project/main",
+            isDefault: true,
+            createdAt: 0,
+            updatedAt: 0,
+          },
+        ],
+        createdAt: 0,
+        updatedAt: 0,
+      };
+      let listedWorktrees: { path: string; branch: string | null; locked: boolean; prunable: boolean }[] | Error = [
+        { path: "/private/tmp/main-project-wt", branch: "feature/same-repo", locked: false, prunable: false },
+        { path: "/repos/main-project/prunable-wt", branch: "feature/stale", locked: false, prunable: true },
+      ];
+
+      host.harness.inspection.sdk.stub("environments.get", async () => anchorEnv as never);
+      host.harness.inspection.sdk.stub("projects.get", async () => projectResponse as never);
+      host.harness.inspection.sdk.stub("hosts.directory", async ({ path }: { path: string }) => ({
+        directory: path.startsWith("/tmp/") ? `/private${path}` : path,
+      }) as never);
+      host.harness.inspection.sdk.stub("plugins.callRpc", async (args: { pluginId: string; method: string }) => {
+        if (args.pluginId === "environment-git-worktree" && args.method === "listExistingWorktrees") {
+          if (listedWorktrees instanceof Error) throw listedWorktrees;
+          return { worktrees: listedWorktrees } as never;
+        }
+        return {} as never;
+      });
+      host.harness.inspection.sdk.stub("threads.spawn", async (args: Record<string, unknown>) => {
+        const id = `wt-guard-${host.threads.size}`;
+        const thread = makeThreadResponse({
+          id,
+          projectId: String(args.projectId),
+          environmentId: `env-${id}`,
+          providerId: String(args.providerId ?? "pi"),
+          status: "active",
+          visibility: "hidden",
+        });
+        host.threads.set(id, thread);
+        return thread;
+      });
+
+      // 1. Unmanaged worktree from a different repo -> rejected (both create and batch)
+      await expect(host.create("origin", "Other repo wt", { worktree: true })).rejects.toThrow(
+        /project's main repository/,
+      );
+      await expect(
+        host.harness.behavior.callAgentTool(
+          "subagent_batch",
+          {
+            title: "Batch other repo wt",
+            worktree: true,
+            tasks: [
+              { task: "Task A", timeout: 60 },
+              { task: "Task B", timeout: 60 },
+            ],
+          },
+          { threadId: "origin", projectId: "project" },
+        ),
+      ).rejects.toThrow(/project's main repository/);
+
+      // 2. Prunable worktree entry -> rejected
+      anchorEnv = { ...anchorEnv, path: "/repos/main-project/prunable-wt", branchName: "feature/stale" };
+      await expect(host.create("origin", "Prunable wt", { worktree: true })).rejects.toThrow(
+        /project's main repository/,
+      );
+
+      // 3. Same-repo manual worktree (symlinked path canonicalized via hosts.directory, plus subdirectory) -> allowed
+      anchorEnv = { ...anchorEnv, path: "/tmp/main-project-wt/packages/app", branchName: "feature/same-repo" };
+      await host.create("origin", "Same repo manual wt", { worktree: true });
+      expect(host.harness.inspection.sdk.callsTo("threads.spawn").at(-1)![0]).toMatchObject({
+        environment: {
+          type: "host",
+          hostId: "host-1",
+          workspace: { type: "managed-worktree", baseBranch: { kind: "named", name: "feature/same-repo" } },
+        },
+      });
+
+      // 4. Unmanaged worktree that is literally the project's configured source path (e.g. bare-repo layout) -> allowed even if RPC fails
+      listedWorktrees = new Error("plugin unavailable");
+      anchorEnv = { ...anchorEnv, path: "/repos/main-project/main", branchName: "main" };
+      await host.create("origin", "Project source worktree", { worktree: true });
+      expect(host.harness.inspection.sdk.callsTo("threads.spawn").at(-1)![0]).toMatchObject({
+        environment: {
+          type: "host",
+          hostId: "host-1",
+          workspace: { type: "managed-worktree", baseBranch: { kind: "named", name: "main" } },
+        },
+      });
+
+      // 5. Unmanaged worktree outside project source when listExistingWorktrees RPC fails -> fails closed
+      anchorEnv = { ...anchorEnv, path: "/tmp/main-project-wt", branchName: "feature/same-repo" };
+      await expect(host.create("origin", "Unverifiable wt", { worktree: true })).rejects.toThrow(
+        /Could not verify.*unmanaged worktree/,
+      );
+
+      // 6. Personal project / project without a local_path source on this host -> rejected
+      projectResponse = { ...projectResponse, kind: "personal", sources: [] };
+      await expect(host.create("origin", "Personal project wt", { worktree: true })).rejects.toThrow(
+        /project repository checkout on this machine/,
       );
     });
   });
