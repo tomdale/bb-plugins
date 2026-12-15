@@ -2,6 +2,8 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
   gatewayModelIdSchema,
   hostContract,
+  MAX_AUDIO_BYTES,
+  MAX_HINT_CHARS,
   reasoningEffortSchema,
   reasoningEffortValues,
   type ReasoningEffort,
@@ -10,12 +12,16 @@ import {
   completeWithGateway,
   DEFAULT_MODEL,
   DEFAULT_REASONING_EFFORT,
+  DEFAULT_TRANSCRIPTION_MODEL,
+  normalizeAudioMediaType,
   sanitizeErrorMessage,
+  transcribeWithGateway,
 } from "./gateway.js";
 
 const SERVICE_ID = "ai-gateway";
 const SERVICE_DISPLAY_NAME = "Vercel AI Gateway";
 const HOST_COMPLETE_TIMEOUT_MS = 8_000;
+const HOST_TRANSCRIBE_TIMEOUT_MS = 65_000;
 const HOST_RPC_GRACE_MS = 2_000;
 const HOST_STATUS_TIMEOUT_MS = 5_000;
 
@@ -61,11 +67,19 @@ export default async function plugin(bb: BbPluginApi) {
       default: DEFAULT_MODEL,
       experimental_schema: gatewayModelIdSchema,
     },
+    transcriptionModel: {
+      type: "string",
+      label: "Transcription model",
+      description:
+        "Vercel AI Gateway transcription model ID for voice input (for example openai/gpt-4o-mini-transcribe or openai/gpt-4o-transcribe).",
+      default: DEFAULT_TRANSCRIPTION_MODEL,
+      experimental_schema: gatewayModelIdSchema,
+    },
     reasoningEffort: {
       type: "select",
       label: "Reasoning effort",
       description:
-        "Optional reasoning_effort passed to AI Gateway. Provider default omits the field.",
+        "Optional reasoning_effort passed to AI Gateway for text tasks. Provider default omits the field.",
       options: [...reasoningEffortValues],
       experimental_optionLabels: {
         default: "Provider default",
@@ -147,6 +161,73 @@ export default async function plugin(bb: BbPluginApi) {
       }
       return result.text;
     },
+    async transcribe(audio, { signal, hint }) {
+      if (audio.size === 0) {
+        throw new Error("Audio recording must not be empty.");
+      }
+      if (audio.size > MAX_AUDIO_BYTES) {
+        throw new Error(
+          `Recordings over ${MAX_AUDIO_BYTES / (1024 * 1024)} MiB are too large to transcribe.`,
+        );
+      }
+
+      const configured = await settings.get();
+      const parsedModel = gatewayModelIdSchema.safeParse(
+        configured.transcriptionModel,
+      );
+      if (!parsedModel.success) {
+        throw new Error(
+          parsedModel.error.issues[0]?.message ??
+            "Invalid AI Gateway transcription model ID.",
+        );
+      }
+
+      const audioBase64 = Buffer.from(await audio.arrayBuffer()).toString(
+        "base64",
+      );
+      const mediaType = normalizeAudioMediaType(audio.type, audio.name);
+      const boundedHint = hint?.trim().slice(0, MAX_HINT_CHARS) || null;
+
+      const serverKey = await resolveServerApiKey(configured.apiKey);
+      if (serverKey !== null) {
+        return transcribeWithGateway({
+          apiKey: serverKey,
+          model: parsedModel.data,
+          audioBase64,
+          mediaType,
+          hint: boundedHint,
+          signal,
+        });
+      }
+
+      const hostId = await primaryHostId();
+      if (hostId === null) {
+        throw new Error(NO_PRIMARY_HOST_MESSAGE);
+      }
+
+      const result = await host.call(
+        "transcribe",
+        {
+          model: parsedModel.data,
+          audioBase64,
+          mediaType,
+          hint: boundedHint,
+          timeoutMs: HOST_TRANSCRIBE_TIMEOUT_MS,
+        },
+        {
+          hostId,
+          signal,
+          timeoutMs: HOST_TRANSCRIBE_TIMEOUT_MS + HOST_RPC_GRACE_MS,
+        },
+      );
+      if (!result.ok) {
+        throw new Error(
+          sanitizeErrorMessage(result.message) ||
+            "Vercel AI Gateway transcription failed.",
+        );
+      }
+      return result.text;
+    },
     async status() {
       const configured = await settings.get();
       const parsedModel = gatewayModelIdSchema.safeParse(configured.model);
@@ -156,6 +237,17 @@ export default async function plugin(bb: BbPluginApi) {
           message:
             parsedModel.error.issues[0]?.message ??
             "Invalid AI Gateway model ID.",
+        };
+      }
+      const parsedTranscriptionModel = gatewayModelIdSchema.safeParse(
+        configured.transcriptionModel,
+      );
+      if (!parsedTranscriptionModel.success) {
+        return {
+          ready: false,
+          message:
+            parsedTranscriptionModel.error.issues[0]?.message ??
+            "Invalid AI Gateway transcription model ID.",
         };
       }
 

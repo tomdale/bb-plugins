@@ -6,7 +6,7 @@ configure it.
 
 | Plugin                                               | What it does                                                          |
 | ---------------------------------------------------- | --------------------------------------------------------------------- |
-| [AI Gateway](bb-plugin-ai-gateway)                   | Thread titles and commit messages through Vercel AI Gateway           |
+| [AI Gateway](bb-plugin-ai-gateway)                   | Thread titles, commit messages, and voice input through Vercel AI Gateway |
 | [Dynamic environment](bb-plugin-dynamic-environment) | Manage command-backed variables and BB's static `env.json` with forms |
 | [Handoff](bb-plugin-handoff)                         | Hand work off to a new thread, in its own worktree for new work       |
 | [Sidebar Switcher](bb-plugin-sidebar-switcher)       | Switch which plugin renders BB's sidebar thread list                  |

@@ -120,4 +120,54 @@ describe("host entry", () => {
       await harness.experimental_dispose();
     }
   });
+
+  it("transcribes audio using the host key and redacts errors", async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "bb-ai-gateway-host-"));
+    process.env.PI_CODING_AGENT_DIR = tempDir;
+    process.env.AI_GATEWAY_API_KEY = "vck_host_voice_secret";
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ text: "Spoken from host" }), {
+          status: 200,
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: { message: "Denied vck_host_voice_secret" },
+          }),
+          { status: 401 },
+        ),
+      );
+
+    const harness = experimental_createHostEntryHarness(hostEntry);
+    try {
+      const okResult = await harness.experimental_call("transcribe", {
+        model: "openai/gpt-4o-mini-transcribe",
+        audioBase64: "UklGRg==",
+        mediaType: "audio/wav",
+        hint: "BB",
+        timeoutMs: 10_000,
+      });
+      expect(okResult).toEqual({ ok: true, text: "Spoken from host" });
+
+      const errResult = await harness.experimental_call("transcribe", {
+        model: "openai/gpt-4o-mini-transcribe",
+        audioBase64: "UklGRg==",
+        mediaType: "audio/wav",
+        hint: null,
+        timeoutMs: 10_000,
+      });
+      expect(errResult.ok).toBe(false);
+      if (!errResult.ok) {
+        expect(errResult.message).not.toContain("vck_host_voice_secret");
+        expect(errResult.message).toContain("[redacted]");
+      }
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      await harness.experimental_dispose();
+    }
+  });
 });

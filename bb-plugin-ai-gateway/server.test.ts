@@ -5,7 +5,7 @@ import {
   experimental_scanPublicSdkOnly,
 } from "@get-bb/plugin-sdk/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DEFAULT_MODEL } from "./gateway.js";
+import { DEFAULT_MODEL, DEFAULT_TRANSCRIPTION_MODEL } from "./gateway.js";
 import plugin from "./server.js";
 
 const packageRoot = dirname(fileURLToPath(import.meta.url));
@@ -26,7 +26,7 @@ describe("ai-gateway plugin server", () => {
     expect(scan.privateDependencies).toEqual([]);
   });
 
-  it("registers a text-only AI service for thread titles and commit messages", async () => {
+  it("registers an AI service for thread titles, commit messages, and voice input", async () => {
     delete process.env.AI_GATEWAY_API_KEY;
     const { bb, harness } = createFakePluginHost({
       pluginId: "ai-gateway",
@@ -40,7 +40,7 @@ describe("ai-gateway plugin server", () => {
       expect(service.id).toBe("ai-gateway");
       expect(service.displayName).toBe("Vercel AI Gateway");
       expect(typeof service.complete).toBe("function");
-      expect(service.transcribe).toBeUndefined();
+      expect(typeof service.transcribe).toBe("function");
       expect(typeof service.status).toBe("function");
       expect(await service.status?.()).toEqual({ ready: true });
     } finally {
@@ -212,6 +212,118 @@ describe("ai-gateway plugin server", () => {
       await expect(
         harness.behavior.setSettings({ model: "not-a-gateway-id" }),
       ).rejects.toThrow();
+      await expect(
+        harness.behavior.setSettings({ transcriptionModel: "whisper-1" }),
+      ).rejects.toThrow();
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("transcribes directly on the server when apiKey setting is set and applies live transcriptionModel updates", async () => {
+    delete process.env.AI_GATEWAY_API_KEY;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ text: "Hello voice" }), { status: 200 }),
+    );
+    const hostRpcSpy = vi.fn();
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "ai-gateway",
+      settings: { apiKey: "vck_setting_key" },
+      experimental_callHostRpc: hostRpcSpy,
+    });
+    try {
+      await plugin(bb);
+      const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
+      const file = new File([new Uint8Array([1, 2, 3, 4])], "clip.webm", {
+        type: "audio/webm;codecs=opus",
+      });
+
+      const first = await service.transcribe!(file, {
+        signal: new AbortController().signal,
+        hint: "Workstreams",
+      });
+      expect(first).toBe("Hello voice");
+      expect(hostRpcSpy).not.toHaveBeenCalled();
+      expect(fetchSpy.mock.calls[0]![1]?.headers).toMatchObject({
+        "ai-model-id": DEFAULT_TRANSCRIPTION_MODEL,
+      });
+
+      await harness.behavior.setSettings({
+        transcriptionModel: "openai/gpt-4o-transcribe",
+      });
+      fetchSpy.mockResolvedValueOnce(
+        new Response(JSON.stringify({ text: "Updated model transcript" }), {
+          status: 200,
+        }),
+      );
+
+      const second = await service.transcribe!(file, {
+        signal: new AbortController().signal,
+        hint: null,
+      });
+      expect(second).toBe("Updated model transcript");
+      expect(fetchSpy.mock.calls[1]![1]?.headers).toMatchObject({
+        "ai-model-id": "openai/gpt-4o-transcribe",
+      });
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("delegates voice transcription to the primary host when no server key is configured", async () => {
+    delete process.env.AI_GATEWAY_API_KEY;
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "ai-gateway",
+      sdk: {
+        system: {
+          config: async () => ({ primaryHostId: "host_primary" }),
+        },
+      },
+      experimental_callHostRpc: async ({ method, hostId, input }) => {
+        expect(hostId).toBe("host_primary");
+        expect(method).toBe("transcribe");
+        expect(input).toMatchObject({
+          model: DEFAULT_TRANSCRIPTION_MODEL,
+          audioBase64: Buffer.from([9, 8, 7]).toString("base64"),
+          mediaType: "audio/mp4",
+          hint: "bb-plugins",
+        });
+        return { ok: true, text: "Host voice transcript" };
+      },
+    });
+    try {
+      await plugin(bb);
+      const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
+      const file = new File([new Uint8Array([9, 8, 7])], "memo.m4a", {
+        type: "",
+      });
+
+      const text = await service.transcribe!(file, {
+        signal: new AbortController().signal,
+        hint: "bb-plugins",
+      });
+      expect(text).toBe("Host voice transcript");
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("rejects empty audio files before calling the gateway", async () => {
+    delete process.env.AI_GATEWAY_API_KEY;
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "ai-gateway",
+      settings: { apiKey: "vck_setting_key" },
+    });
+    try {
+      await plugin(bb);
+      const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
+      const emptyFile = new File([], "empty.wav", { type: "audio/wav" });
+      await expect(
+        service.transcribe!(emptyFile, {
+          signal: new AbortController().signal,
+          hint: null,
+        }),
+      ).rejects.toThrow("must not be empty");
     } finally {
       await harness.lifecycle.dispose();
     }

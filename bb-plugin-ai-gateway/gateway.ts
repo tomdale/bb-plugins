@@ -4,22 +4,60 @@ import { join } from "node:path";
 import { z } from "zod";
 import {
   gatewayModelIdSchema,
+  MAX_HINT_CHARS,
   reasoningEffortSchema,
   type ReasoningEffort,
 } from "./contract.js";
 
 export const DEFAULT_MODEL = "google/gemini-2.5-flash-lite";
+export const DEFAULT_TRANSCRIPTION_MODEL = "openai/gpt-4o-mini-transcribe";
 export const DEFAULT_REASONING_EFFORT: ReasoningEffort = "default";
 export const AI_GATEWAY_CHAT_URL =
   "https://ai-gateway.vercel.sh/v1/chat/completions";
+export const AI_GATEWAY_TRANSCRIPTION_URL =
+  "https://ai-gateway.vercel.sh/v4/ai/transcription-model";
 
 const MAX_COMPLETION_TOKENS = 512;
 const MAX_ERROR_BODY_BYTES = 8 * 1024;
 const MAX_RESPONSE_BYTES = 256 * 1024;
+const MAX_TRANSCRIPTION_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_ERROR_MESSAGE_CHARS = 240;
 
 export const MISSING_KEY_MESSAGE =
   "No Vercel AI Gateway API key found. Add one in AI Gateway plugin settings, set AI_GATEWAY_API_KEY, or configure vercel-ai-gateway in Pi.";
+
+const MIME_TYPE_ALIASES: Record<string, string> = {
+  "audio/webm": "audio/webm",
+  "video/webm": "audio/webm",
+  "audio/ogg": "audio/ogg",
+  "audio/opus": "audio/ogg",
+  "audio/mp4": "audio/mp4",
+  "audio/m4a": "audio/mp4",
+  "audio/x-m4a": "audio/mp4",
+  "audio/mpeg": "audio/mpeg",
+  "audio/mp3": "audio/mpeg",
+  "audio/wav": "audio/wav",
+  "audio/x-wav": "audio/wav",
+  "audio/wave": "audio/wav",
+  "audio/flac": "audio/flac",
+  "audio/x-flac": "audio/flac",
+  "audio/aac": "audio/aac",
+};
+
+const EXTENSION_MIME_TYPES: Record<string, string> = {
+  webm: "audio/webm",
+  ogg: "audio/ogg",
+  oga: "audio/ogg",
+  opus: "audio/ogg",
+  mp4: "audio/mp4",
+  m4a: "audio/mp4",
+  mp3: "audio/mpeg",
+  mpeg: "audio/mpeg",
+  mpga: "audio/mpeg",
+  wav: "audio/wav",
+  flac: "audio/flac",
+  aac: "audio/aac",
+};
 
 const contentPartSchema = z.object({
   type: z.string(),
@@ -39,6 +77,10 @@ const chatCompletionsResponseSchema = z.object({
       }),
     )
     .min(1),
+});
+
+const transcriptionResponseSchema = z.object({
+  text: z.string(),
 });
 
 export function sanitizeErrorMessage(
@@ -135,7 +177,9 @@ export function extractCompletionText(payload: unknown): string {
       ? content
       : Array.isArray(content)
         ? content
-            .filter((part) => part.type === "text" && typeof part.text === "string")
+            .filter(
+              (part) => part.type === "text" && typeof part.text === "string",
+            )
             .map((part) => part.text)
             .join("")
         : "";
@@ -144,6 +188,38 @@ export function extractCompletionText(payload: unknown): string {
     throw new Error("Vercel AI Gateway returned an empty completion.");
   }
   return text;
+}
+
+export function extractTranscriptionText(payload: unknown): string {
+  const parsed = transcriptionResponseSchema.safeParse(payload);
+  if (!parsed.success) {
+    throw new Error(
+      "Vercel AI Gateway returned an unexpected transcription response.",
+    );
+  }
+  // Empty string is valid for recordings with no speech; BB handles it quietly.
+  return parsed.data.text.trim();
+}
+
+/**
+ * Strips MIME parameters (such as `;codecs=opus` from MediaRecorder) because
+ * Vercel AI Gateway's `/v4/ai/transcription-model` rejects parameterized media
+ * types, and falls back to the filename extension when the MIME type is blank
+ * or generic.
+ */
+export function normalizeAudioMediaType(
+  mimeType: string | undefined,
+  filename?: string,
+): string {
+  const baseMime = mimeType?.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (baseMime.length > 0 && baseMime !== "application/octet-stream") {
+    return MIME_TYPE_ALIASES[baseMime] ?? baseMime;
+  }
+  const extension = filename?.split(".").pop()?.trim().toLowerCase() ?? "";
+  if (extension.length > 0 && extension in EXTENSION_MIME_TYPES) {
+    return EXTENSION_MIME_TYPES[extension]!;
+  }
+  return "audio/webm";
 }
 
 export interface GatewayCompleteOptions {
@@ -246,11 +322,123 @@ export async function completeWithGateway({
   return extractCompletionText(payload);
 }
 
+export interface GatewayTranscribeOptions {
+  apiKey: string;
+  model: string;
+  audioBase64: string;
+  mediaType: string;
+  hint?: string | null;
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+}
+
+export async function transcribeWithGateway({
+  apiKey,
+  model,
+  audioBase64,
+  mediaType,
+  hint = null,
+  signal,
+  fetchImpl = fetch,
+}: GatewayTranscribeOptions): Promise<string> {
+  const trimmedKey = apiKey.trim();
+  if (trimmedKey.length === 0) {
+    throw new Error(MISSING_KEY_MESSAGE);
+  }
+  const parsedModel = gatewayModelIdSchema.safeParse(model);
+  if (!parsedModel.success) {
+    throw new Error(
+      parsedModel.error.issues[0]?.message ??
+        "Invalid AI Gateway transcription model ID.",
+    );
+  }
+  if (audioBase64.length === 0) {
+    throw new Error("Audio recording must not be empty.");
+  }
+  const normalizedMediaType = normalizeAudioMediaType(mediaType);
+  const trimmedHint = hint?.trim().slice(0, MAX_HINT_CHARS) || null;
+
+  const requestBody: Record<string, unknown> = {
+    audio: audioBase64,
+    mediaType: normalizedMediaType,
+  };
+  if (
+    trimmedHint !== null &&
+    parsedModel.data.toLowerCase().startsWith("openai/")
+  ) {
+    requestBody.providerOptions = {
+      openai: { prompt: trimmedHint },
+    };
+  }
+
+  let response: Response;
+  try {
+    response = await fetchImpl(AI_GATEWAY_TRANSCRIPTION_URL, {
+      method: "POST",
+      signal,
+      headers: {
+        authorization: `Bearer ${trimmedKey}`,
+        "ai-gateway-protocol-version": "0.0.1",
+        "ai-transcription-model-specification-version": "4",
+        "ai-model-id": parsedModel.data,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(requestBody),
+    });
+  } catch (error) {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new Error("Vercel AI Gateway transcription was cancelled.");
+    }
+    const detail =
+      error instanceof Error
+        ? sanitizeErrorMessage(error.message, trimmedKey)
+        : "";
+    throw new Error(
+      detail
+        ? `Could not connect to Vercel AI Gateway: ${detail}`
+        : "Could not connect to Vercel AI Gateway.",
+    );
+  }
+
+  if (!response.ok) {
+    let detail: string | undefined;
+    try {
+      const errorBody = await readBoundedText(response, MAX_ERROR_BODY_BYTES);
+      detail = extractGatewayError(errorBody, trimmedKey);
+    } catch {
+      await response.body?.cancel();
+    }
+    throw new Error(
+      `Vercel AI Gateway transcription failed (${response.status})${detail ? `: ${detail}` : "."}`,
+    );
+  }
+
+  const rawBody = await readBoundedText(
+    response,
+    MAX_TRANSCRIPTION_RESPONSE_BYTES,
+  );
+  if (rawBody.length === 0) {
+    throw new Error(
+      "Vercel AI Gateway returned an empty transcription response.",
+    );
+  }
+  let payload: unknown;
+  try {
+    payload = JSON.parse(rawBody);
+  } catch {
+    throw new Error("Vercel AI Gateway returned malformed transcription JSON.");
+  }
+  return extractTranscriptionText(payload);
+}
+
 export function resolvePiAuthPath(
   env: NodeJS.ProcessEnv = process.env,
   homeDir: string = homedir(),
 ): string {
-  const agentDir = env.PI_CODING_AGENT_DIR?.trim() || join(homeDir, ".pi", "agent");
+  const agentDir =
+    env.PI_CODING_AGENT_DIR?.trim() || join(homeDir, ".pi", "agent");
   return join(agentDir, "auth.json");
 }
 

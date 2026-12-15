@@ -5,6 +5,7 @@ import {
   MISSING_KEY_MESSAGE,
   resolveHostGatewayKey,
   sanitizeErrorMessage,
+  transcribeWithGateway,
 } from "./gateway.js";
 
 export default experimental_defineHostEntry({
@@ -43,6 +44,39 @@ export default experimental_defineHostEntry({
         const message =
           sanitizeErrorMessage(raw, apiKey) ||
           "Vercel AI Gateway completion failed.";
+        return { ok: false as const, message };
+      }
+    },
+    transcribe: async (
+      { model, audioBase64, mediaType, hint, timeoutMs },
+      context,
+    ) => {
+      const apiKey = await resolveHostGatewayKey();
+      if (apiKey === null) {
+        return { ok: false as const, message: MISSING_KEY_MESSAGE };
+      }
+      const signal = AbortSignal.any([
+        context.signal,
+        AbortSignal.timeout(timeoutMs),
+      ]);
+      try {
+        const text = await transcribeWithGateway({
+          apiKey,
+          model,
+          audioBase64,
+          mediaType,
+          hint,
+          signal,
+        });
+        return { ok: true as const, text };
+      } catch (error) {
+        const raw =
+          error instanceof Error
+            ? error.message
+            : "Vercel AI Gateway transcription failed.";
+        const message =
+          sanitizeErrorMessage(raw, apiKey) ||
+          "Vercel AI Gateway transcription failed.";
         return { ok: false as const, message };
       }
     },

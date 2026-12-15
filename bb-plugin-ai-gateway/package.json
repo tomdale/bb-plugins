@@ -2,14 +2,14 @@
   "name": "bb-plugin-ai-gateway",
   "version": "0.1.0",
   "type": "module",
-  "description": "Direct Vercel AI Gateway AI service for BB thread titles and commit messages.",
+  "description": "Direct Vercel AI Gateway AI service for BB thread titles, commit messages, and voice input.",
   "engines": {
     "bb": ">=0.44",
     "bbPluginSdk": ">=0.6.5"
   },
   "bb": {
     "name": "AI Gateway",
-    "description": "Thread titles and commit messages through Vercel AI Gateway.",
+    "description": "Thread titles, commit messages, and voice input through Vercel AI Gateway.",
     "branding": {
       "icon": "AiBrain01"
     },

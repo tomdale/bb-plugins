@@ -2,12 +2,16 @@ import { describe, expect, it, vi } from "vitest";
 import { gatewayModelIdSchema } from "./contract.js";
 import {
   AI_GATEWAY_CHAT_URL,
+  AI_GATEWAY_TRANSCRIPTION_URL,
   completeWithGateway,
   extractCompletionText,
   extractGatewayError,
+  extractTranscriptionText,
+  normalizeAudioMediaType,
   resolveHostGatewayKey,
   resolvePiAuthPath,
   sanitizeErrorMessage,
+  transcribeWithGateway,
 } from "./gateway.js";
 
 describe("gatewayModelIdSchema", () => {
@@ -270,5 +274,119 @@ describe("resolveHostGatewayKey", () => {
       readFileImpl: async () => JSON.stringify({ other: { type: "api_key", key: "x" } }),
     });
     expect(key).toBeNull();
+  });
+});
+
+describe("normalizeAudioMediaType and extractTranscriptionText", () => {
+  it("strips codec parameters and normalizes common aliases", () => {
+    expect(normalizeAudioMediaType("audio/webm;codecs=opus")).toBe("audio/webm");
+    expect(normalizeAudioMediaType("video/webm;codecs=opus")).toBe("audio/webm");
+    expect(normalizeAudioMediaType("audio/x-m4a")).toBe("audio/mp4");
+    expect(normalizeAudioMediaType("audio/x-wav; charset=binary")).toBe(
+      "audio/wav",
+    );
+  });
+
+  it("infers media type from filename extension when MIME type is empty or generic", () => {
+    expect(normalizeAudioMediaType("", "clip.m4a")).toBe("audio/mp4");
+    expect(
+      normalizeAudioMediaType("application/octet-stream", "voice.ogg"),
+    ).toBe("audio/ogg");
+    expect(normalizeAudioMediaType(undefined, "unknown")).toBe("audio/webm");
+  });
+
+  it("allows empty transcripts for silent recordings and trims surrounding whitespace", () => {
+    expect(extractTranscriptionText({ text: "" })).toBe("");
+    expect(extractTranscriptionText({ text: "  hello world \n" })).toBe(
+      "hello world",
+    );
+    expect(() => extractTranscriptionText({})).toThrow(
+      "unexpected transcription response",
+    );
+  });
+});
+
+describe("transcribeWithGateway", () => {
+  it("posts base64 audio to /v4/ai/transcription-model with OpenAI prompt hint", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ text: "Hello from AI Gateway." }), {
+        status: 200,
+      }),
+    );
+
+    const text = await transcribeWithGateway({
+      apiKey: "vck_test_key",
+      model: "openai/gpt-4o-mini-transcribe",
+      audioBase64: "UklGRg==",
+      mediaType: "audio/webm;codecs=opus",
+      hint: "Vercel AI Gateway, BB",
+      fetchImpl: fetchMock,
+    });
+
+    expect(text).toBe("Hello from AI Gateway.");
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe(AI_GATEWAY_TRANSCRIPTION_URL);
+    expect(init?.headers).toEqual({
+      authorization: "Bearer vck_test_key",
+      "ai-gateway-protocol-version": "0.0.1",
+      "ai-transcription-model-specification-version": "4",
+      "ai-model-id": "openai/gpt-4o-mini-transcribe",
+      "content-type": "application/json",
+    });
+    expect(JSON.parse(String(init?.body))).toEqual({
+      audio: "UklGRg==",
+      mediaType: "audio/webm",
+      providerOptions: {
+        openai: { prompt: "Vercel AI Gateway, BB" },
+      },
+    });
+  });
+
+  it("omits OpenAI providerOptions for non-OpenAI transcription models", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ text: "Transcript text" }), { status: 200 }),
+    );
+
+    await transcribeWithGateway({
+      apiKey: "vck_test_key",
+      model: "elevenlabs/scribe-v2",
+      audioBase64: "UklGRg==",
+      mediaType: "audio/wav",
+      hint: "custom terms",
+      fetchImpl: fetchMock,
+    });
+
+    const body = JSON.parse(String(fetchMock.mock.calls[0]![1]?.body)) as Record<
+      string,
+      unknown
+    >;
+    expect(body).toEqual({
+      audio: "UklGRg==",
+      mediaType: "audio/wav",
+    });
+  });
+
+  it("redacts API keys on transcription HTTP errors", async () => {
+    const secret = "vck_transcribe_secret";
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          error: { message: `Rejected ${secret}` },
+        }),
+        { status: 403 },
+      ),
+    );
+
+    await expect(
+      transcribeWithGateway({
+        apiKey: secret,
+        model: "openai/gpt-4o-mini-transcribe",
+        audioBase64: "UklGRg==",
+        mediaType: "audio/wav",
+        fetchImpl: fetchMock,
+      }),
+    ).rejects.toThrow(
+      "Vercel AI Gateway transcription failed (403): Rejected [redacted]",
+    );
   });
 });
