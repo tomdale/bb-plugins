@@ -11,7 +11,7 @@
     "name": "AI Gateway",
     "description": "Thread titles, commit messages, and voice input through Vercel AI Gateway.",
     "branding": {
-      "icon": "AiBrain01"
+      "icon": "./assets/icon.svg"
     },
     "server": "./server.ts",
     "app": "./app.tsx",
@@ -54,6 +54,7 @@
     "README.md",
     "app.css",
     "app.tsx",
+    "assets",
     "components",
     "components.json",
     "contract.ts",
