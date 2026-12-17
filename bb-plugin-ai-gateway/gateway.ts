@@ -6,9 +6,15 @@ import {
   gatewayModelIdSchema,
   MAX_HINT_CHARS,
   reasoningEffortSchema,
+  type ChatMessage,
+  type CompletionUsage,
+  type EmbeddingUsage,
+  type GatewayCredits,
   type HostCredentialsInspection,
   type ModelCatalogItem,
   type ReasoningEffort,
+  type ServiceTier,
+  type SpeechOutputFormat,
 } from "./contract.js";
 import {
   DEFAULT_MODEL,
@@ -23,21 +29,44 @@ export {
   DEFAULT_TRANSCRIPTION_MODEL,
 } from "./models.js";
 
+export const DEFAULT_SPEECH_MODEL = "openai/gpt-4o-mini-tts";
+export const DEFAULT_SPEECH_OUTPUT_FORMAT: SpeechOutputFormat = "mp3";
+
 export const AI_GATEWAY_CHAT_URL =
   "https://ai-gateway.vercel.sh/v1/chat/completions";
 export const AI_GATEWAY_TRANSCRIPTION_URL =
   "https://ai-gateway.vercel.sh/v4/ai/transcription-model";
+export const AI_GATEWAY_SPEECH_URL =
+  "https://ai-gateway.vercel.sh/v4/ai/speech-model";
+export const AI_GATEWAY_EMBEDDINGS_URL =
+  "https://ai-gateway.vercel.sh/v1/embeddings";
 export const AI_GATEWAY_MODELS_URL = "https://ai-gateway.vercel.sh/v1/models";
+export const AI_GATEWAY_CREDITS_URL = "https://ai-gateway.vercel.sh/v1/credits";
 
 const MAX_COMPLETION_TOKENS = 512;
 const MAX_ERROR_BODY_BYTES = 8 * 1024;
-const MAX_RESPONSE_BYTES = 256 * 1024;
+const MAX_RESPONSE_BYTES = 512 * 1024;
 const MAX_TRANSCRIPTION_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_SPEECH_AUDIO_BYTES = 10 * 1024 * 1024;
+const MAX_SPEECH_RESPONSE_BYTES =
+  Math.ceil(MAX_SPEECH_AUDIO_BYTES / 3) * 4 + 64 * 1024;
+const MAX_EMBEDDINGS_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_MODELS_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_CREDITS_RESPONSE_BYTES = 16 * 1024;
 const MAX_ERROR_MESSAGE_CHARS = 240;
+const MAX_REASONING_CHARS = 100_000;
 
 export const MISSING_KEY_MESSAGE =
   "No Vercel AI Gateway API key found. Add one in Vercel AI Gateway plugin settings, set AI_GATEWAY_API_KEY, or configure vercel-ai-gateway in Pi.";
+
+const SPEECH_OUTPUT_MEDIA_TYPES: Record<SpeechOutputFormat, string> = {
+  mp3: "audio/mpeg",
+  opus: "audio/opus",
+  aac: "audio/aac",
+  flac: "audio/flac",
+  wav: "audio/wav",
+  pcm: "audio/pcm",
+};
 
 const MIME_TYPE_ALIASES: Record<string, string> = {
   "audio/webm": "audio/webm",
@@ -86,15 +115,90 @@ const chatCompletionsResponseSchema = z.object({
             .union([z.string(), z.array(contentPartSchema)])
             .nullable()
             .optional(),
+          reasoning: z.string().nullable().optional(),
         }),
+        finish_reason: z.string().nullable().optional(),
       }),
     )
     .min(1),
+  usage: z
+    .object({
+      prompt_tokens: z.number().optional(),
+      completion_tokens: z.number().optional(),
+      cost: z.union([z.number(), z.string()]).optional(),
+    })
+    .optional(),
+  provider_metadata: z
+    .object({
+      gateway: z
+        .object({
+          cost: z.union([z.number(), z.string()]).optional(),
+          gatewayCost: z.union([z.number(), z.string()]).optional(),
+        })
+        .optional(),
+    })
+    .optional(),
+  providerMetadata: z
+    .object({
+      gateway: z
+        .object({
+          cost: z.union([z.number(), z.string()]).optional(),
+          gatewayCost: z.union([z.number(), z.string()]).optional(),
+        })
+        .optional(),
+    })
+    .optional(),
 });
 
 const transcriptionResponseSchema = z.object({
   text: z.string(),
 });
+
+const embeddingsResponseSchema = z.object({
+  data: z.array(
+    z.object({
+      index: z.number().int().nonnegative(),
+      embedding: z.array(z.number()),
+    }),
+  ),
+  usage: z
+    .object({
+      prompt_tokens: z.number().optional(),
+      total_tokens: z.number().optional(),
+      cost: z.union([z.number(), z.string()]).optional(),
+    })
+    .optional(),
+  provider_metadata: z
+    .object({
+      gateway: z
+        .object({
+          cost: z.union([z.number(), z.string()]).optional(),
+          gatewayCost: z.union([z.number(), z.string()]).optional(),
+        })
+        .optional(),
+    })
+    .optional(),
+  providerMetadata: z
+    .object({
+      gateway: z
+        .object({
+          cost: z.union([z.number(), z.string()]).optional(),
+          gatewayCost: z.union([z.number(), z.string()]).optional(),
+        })
+        .optional(),
+    })
+    .optional(),
+});
+
+function parseFiniteNonNegativeNumber(value: unknown): number | null {
+  const num =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && value.trim().length > 0
+        ? Number(value)
+        : NaN;
+  return Number.isFinite(num) && num >= 0 ? num : null;
+}
 
 export function sanitizeErrorMessage(
   message: string,
@@ -179,12 +283,24 @@ export function extractGatewayError(
   return safe.length > 0 ? safe : undefined;
 }
 
-export function extractCompletionText(payload: unknown): string {
+export interface GatewayCompletionResult {
+  model: string;
+  text: string;
+  reasoning: string | null;
+  finishReason: string | null;
+  usage: CompletionUsage;
+}
+
+export function extractCompletionResult(
+  payload: unknown,
+  model: string,
+): GatewayCompletionResult {
   const parsed = chatCompletionsResponseSchema.safeParse(payload);
   if (!parsed.success) {
     throw new Error("Vercel AI Gateway returned an unexpected response shape.");
   }
-  const content = parsed.data.choices[0]!.message.content;
+  const choice = parsed.data.choices[0]!;
+  const content = choice.message.content;
   const rawText =
     typeof content === "string"
       ? content
@@ -200,7 +316,39 @@ export function extractCompletionText(payload: unknown): string {
   if (text.length === 0) {
     throw new Error("Vercel AI Gateway returned an empty completion.");
   }
-  return text;
+  const reasoningRaw = choice.message.reasoning?.trim() ?? "";
+  const gw =
+    parsed.data.providerMetadata?.gateway ??
+    parsed.data.provider_metadata?.gateway;
+  const inputTokens = Math.max(
+    0,
+    Math.trunc(parsed.data.usage?.prompt_tokens ?? 0),
+  );
+  const outputTokens = Math.max(
+    0,
+    Math.trunc(parsed.data.usage?.completion_tokens ?? 0),
+  );
+  const costUsd = parseFiniteNonNegativeNumber(
+    gw?.gatewayCost ?? gw?.cost ?? parsed.data.usage?.cost,
+  );
+  return {
+    model,
+    text,
+    reasoning:
+      reasoningRaw.length > 0
+        ? reasoningRaw.slice(0, MAX_REASONING_CHARS)
+        : null,
+    finishReason: choice.finish_reason ?? null,
+    usage: {
+      inputTokens,
+      outputTokens,
+      costUsd,
+    },
+  };
+}
+
+export function extractCompletionText(payload: unknown): string {
+  return extractCompletionResult(payload, DEFAULT_MODEL).text;
 }
 
 export function extractTranscriptionText(payload: unknown): string {
@@ -235,23 +383,79 @@ export function normalizeAudioMediaType(
   return "audio/webm";
 }
 
-export interface GatewayCompleteOptions {
+function validateStrictBase64Audio(payload: unknown): string {
+  if (
+    typeof payload !== "object" ||
+    payload === null ||
+    Array.isArray(payload) ||
+    !("audio" in payload) ||
+    typeof payload.audio !== "string"
+  ) {
+    throw new Error("Vercel AI Gateway returned an invalid speech response.");
+  }
+  const encoded = payload.audio;
+  if (encoded.length === 0 || encoded.length % 4 !== 0) {
+    throw new Error("Vercel AI Gateway returned invalid base64 audio.");
+  }
+  const decodedLength =
+    (encoded.length / 4) * 3 -
+    (encoded.endsWith("==") ? 2 : encoded.endsWith("=") ? 1 : 0);
+  if (decodedLength === 0) {
+    throw new Error("Vercel AI Gateway returned empty audio.");
+  }
+  if (decodedLength > MAX_SPEECH_AUDIO_BYTES) {
+    throw new Error("Generated audio exceeds the 10 MiB limit.");
+  }
+  if (
+    !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(
+      encoded,
+    )
+  ) {
+    throw new Error("Vercel AI Gateway returned invalid base64 audio.");
+  }
+  const alphabet =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  if (
+    (encoded.endsWith("==") &&
+      (alphabet.indexOf(encoded.at(-3) ?? "") & 15) !== 0) ||
+    (encoded.endsWith("=") &&
+      !encoded.endsWith("==") &&
+      (alphabet.indexOf(encoded.at(-2) ?? "") & 3) !== 0)
+  ) {
+    throw new Error("Vercel AI Gateway returned invalid base64 audio.");
+  }
+  return encoded;
+}
+
+export interface GatewayCompleteRequestOptions {
   apiKey: string;
   model: string;
-  prompt: string;
+  prompt?: string;
+  messages?: readonly ChatMessage[];
+  systemPrompt?: string;
   reasoningEffort?: ReasoningEffort;
+  maxTokens?: number;
+  outputSchema?: Record<string, unknown>;
+  schemaName?: string;
+  serviceTier?: ServiceTier;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 }
 
-export async function completeWithGateway({
+export async function requestGatewayCompletion({
   apiKey,
   model,
   prompt,
+  messages,
+  systemPrompt,
   reasoningEffort = DEFAULT_REASONING_EFFORT,
+  maxTokens = MAX_COMPLETION_TOKENS,
+  outputSchema,
+  schemaName,
+  serviceTier,
   signal,
   fetchImpl = fetch,
-}: GatewayCompleteOptions): Promise<string> {
+}: GatewayCompleteRequestOptions): Promise<GatewayCompletionResult> {
   const trimmedKey = apiKey.trim();
   if (trimmedKey.length === 0) {
     throw new Error(MISSING_KEY_MESSAGE);
@@ -266,19 +470,50 @@ export async function completeWithGateway({
   if (!parsedEffort.success) {
     throw new Error("Invalid reasoning effort setting.");
   }
-  if (prompt.trim().length === 0) {
-    throw new Error("Prompt must not be empty.");
+
+  let resolvedMessages: ChatMessage[];
+  if (messages && messages.length > 0) {
+    resolvedMessages =
+      systemPrompt && systemPrompt.trim().length > 0
+        ? [{ role: "system", content: systemPrompt }, ...messages]
+        : [...messages];
+  } else {
+    if (!prompt || prompt.trim().length === 0) {
+      throw new Error("Prompt must not be empty.");
+    }
+    resolvedMessages =
+      systemPrompt && systemPrompt.trim().length > 0
+        ? [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: prompt },
+          ]
+        : [{ role: "user", content: prompt }];
   }
 
   const requestBody: Record<string, unknown> = {
     model: parsedModel.data,
-    messages: [{ role: "user", content: prompt }],
-    max_tokens: MAX_COMPLETION_TOKENS,
+    messages: resolvedMessages,
+    max_tokens: maxTokens,
   };
   // Omitting reasoning_effort keeps each provider's default behavior, avoiding
   // thinking-token spikes on models that treat explicit flags differently.
   if (parsedEffort.data !== "default") {
     requestBody.reasoning_effort = parsedEffort.data;
+  }
+  if (outputSchema !== undefined) {
+    requestBody.response_format = {
+      type: "json_schema",
+      json_schema: {
+        name: schemaName ?? "response",
+        strict: true,
+        schema: outputSchema,
+      },
+    };
+  }
+  if (serviceTier !== undefined && serviceTier !== "default") {
+    requestBody.providerOptions = {
+      gateway: { serviceTier },
+    };
   }
 
   let response: Response;
@@ -332,7 +567,23 @@ export async function completeWithGateway({
   } catch {
     throw new Error("Vercel AI Gateway returned malformed JSON.");
   }
-  return extractCompletionText(payload);
+  return extractCompletionResult(payload, parsedModel.data);
+}
+
+export interface GatewayCompleteOptions {
+  apiKey: string;
+  model: string;
+  prompt: string;
+  reasoningEffort?: ReasoningEffort;
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+}
+
+export async function completeWithGateway(
+  options: GatewayCompleteOptions,
+): Promise<string> {
+  const result = await requestGatewayCompletion(options);
+  return result.text;
 }
 
 export interface GatewayTranscribeOptions {
@@ -444,6 +695,323 @@ export async function transcribeWithGateway({
     throw new Error("Vercel AI Gateway returned malformed transcription JSON.");
   }
   return extractTranscriptionText(payload);
+}
+
+export interface GatewaySpeechOptions {
+  apiKey: string;
+  model?: string;
+  text: string;
+  voice?: string;
+  speed?: number;
+  outputFormat?: SpeechOutputFormat;
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+}
+
+export interface GatewaySpeechResult {
+  model: string;
+  mediaType: string;
+  audioBase64: string;
+}
+
+export async function synthesizeSpeechWithGateway({
+  apiKey,
+  model = DEFAULT_SPEECH_MODEL,
+  text,
+  voice,
+  speed,
+  outputFormat = DEFAULT_SPEECH_OUTPUT_FORMAT,
+  signal,
+  fetchImpl = fetch,
+}: GatewaySpeechOptions): Promise<GatewaySpeechResult> {
+  const trimmedKey = apiKey.trim();
+  if (trimmedKey.length === 0) {
+    throw new Error(MISSING_KEY_MESSAGE);
+  }
+  const parsedModel = gatewayModelIdSchema.safeParse(model);
+  if (!parsedModel.success) {
+    throw new Error(
+      parsedModel.error.issues[0]?.message ??
+        "Invalid AI Gateway speech model ID.",
+    );
+  }
+  if (text.trim().length === 0) {
+    throw new Error("Speech text must not be empty.");
+  }
+
+  const requestBody: Record<string, unknown> = {
+    text,
+    outputFormat,
+  };
+  if (voice !== undefined) requestBody.voice = voice;
+  if (speed !== undefined) requestBody.speed = speed;
+
+  let response: Response;
+  try {
+    response = await fetchImpl(AI_GATEWAY_SPEECH_URL, {
+      method: "POST",
+      signal,
+      headers: {
+        authorization: `Bearer ${trimmedKey}`,
+        "ai-gateway-protocol-version": "0.0.1",
+        "ai-speech-model-specification-version": "4",
+        "ai-model-id": parsedModel.data,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(requestBody),
+    });
+  } catch (error) {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new Error("Vercel AI Gateway speech request was cancelled.");
+    }
+    const detail =
+      error instanceof Error
+        ? sanitizeErrorMessage(error.message, trimmedKey)
+        : "";
+    throw new Error(
+      detail
+        ? `Could not connect to Vercel AI Gateway: ${detail}`
+        : "Could not connect to Vercel AI Gateway.",
+    );
+  }
+
+  if (!response.ok) {
+    let detail: string | undefined;
+    try {
+      const errorBody = await readBoundedText(response, MAX_ERROR_BODY_BYTES);
+      detail = extractGatewayError(errorBody, trimmedKey);
+    } catch {
+      await response.body?.cancel();
+    }
+    throw new Error(
+      `Vercel AI Gateway speech request failed (${response.status})${detail ? `: ${detail}` : "."}`,
+    );
+  }
+
+  const rawBody = await readBoundedText(response, MAX_SPEECH_RESPONSE_BYTES);
+  if (rawBody.length === 0) {
+    throw new Error("Vercel AI Gateway returned an empty speech response.");
+  }
+  let payload: unknown;
+  try {
+    payload = JSON.parse(rawBody);
+  } catch {
+    throw new Error("Vercel AI Gateway returned malformed speech JSON.");
+  }
+  const audioBase64 = validateStrictBase64Audio(payload);
+  return {
+    model: parsedModel.data,
+    mediaType: SPEECH_OUTPUT_MEDIA_TYPES[outputFormat],
+    audioBase64,
+  };
+}
+
+export interface GatewayEmbedOptions {
+  apiKey: string;
+  model: string;
+  inputs: readonly string[];
+  dimensions?: number;
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+}
+
+export interface GatewayEmbedResult {
+  model: string;
+  vectors: number[][];
+  usage: EmbeddingUsage;
+}
+
+export async function embedWithGateway({
+  apiKey,
+  model,
+  inputs,
+  dimensions,
+  signal,
+  fetchImpl = fetch,
+}: GatewayEmbedOptions): Promise<GatewayEmbedResult> {
+  const trimmedKey = apiKey.trim();
+  if (trimmedKey.length === 0) {
+    throw new Error(MISSING_KEY_MESSAGE);
+  }
+  const parsedModel = gatewayModelIdSchema.safeParse(model);
+  if (!parsedModel.success) {
+    throw new Error(
+      parsedModel.error.issues[0]?.message ??
+        "Invalid AI Gateway embedding model ID.",
+    );
+  }
+  if (inputs.length === 0) {
+    throw new Error("Embedding inputs must not be empty.");
+  }
+
+  const requestBody: Record<string, unknown> = {
+    model: parsedModel.data,
+    input: [...inputs],
+  };
+  if (dimensions !== undefined) {
+    requestBody.dimensions = dimensions;
+  }
+
+  let response: Response;
+  try {
+    response = await fetchImpl(AI_GATEWAY_EMBEDDINGS_URL, {
+      method: "POST",
+      signal,
+      headers: {
+        authorization: `Bearer ${trimmedKey}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(requestBody),
+    });
+  } catch (error) {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new Error("Vercel AI Gateway embeddings request was cancelled.");
+    }
+    const detail =
+      error instanceof Error
+        ? sanitizeErrorMessage(error.message, trimmedKey)
+        : "";
+    throw new Error(
+      detail
+        ? `Could not connect to Vercel AI Gateway: ${detail}`
+        : "Could not connect to Vercel AI Gateway.",
+    );
+  }
+
+  if (!response.ok) {
+    let detail: string | undefined;
+    try {
+      const errorBody = await readBoundedText(response, MAX_ERROR_BODY_BYTES);
+      detail = extractGatewayError(errorBody, trimmedKey);
+    } catch {
+      await response.body?.cancel();
+    }
+    throw new Error(
+      `Vercel AI Gateway embeddings failed (${response.status})${detail ? `: ${detail}` : "."}`,
+    );
+  }
+
+  const rawBody = await readBoundedText(
+    response,
+    MAX_EMBEDDINGS_RESPONSE_BYTES,
+  );
+  if (rawBody.length === 0) {
+    throw new Error("Vercel AI Gateway returned an empty embeddings response.");
+  }
+  let payload: unknown;
+  try {
+    payload = JSON.parse(rawBody);
+  } catch {
+    throw new Error("Vercel AI Gateway returned malformed embeddings JSON.");
+  }
+  const parsed = embeddingsResponseSchema.safeParse(payload);
+  if (!parsed.success) {
+    throw new Error(
+      "Vercel AI Gateway returned an unexpected embeddings response shape.",
+    );
+  }
+  if (parsed.data.data.length !== inputs.length) {
+    throw new Error(
+      `Vercel AI Gateway embeddings returned ${parsed.data.data.length} vectors for ${inputs.length} inputs.`,
+    );
+  }
+  const sorted = [...parsed.data.data].sort((a, b) => a.index - b.index);
+  const vectors = sorted.map((item, idx) => {
+    if (item.index !== idx) {
+      throw new Error(
+        `Vercel AI Gateway embeddings returned non-contiguous index ${item.index} at position ${idx}.`,
+      );
+    }
+    if (dimensions !== undefined && item.embedding.length !== dimensions) {
+      throw new Error(
+        `Vercel AI Gateway embeddings returned ${item.embedding.length} dimensions; expected ${dimensions}.`,
+      );
+    }
+    return item.embedding;
+  });
+  const gw =
+    parsed.data.providerMetadata?.gateway ??
+    parsed.data.provider_metadata?.gateway;
+  const inputTokens = Math.max(
+    0,
+    Math.trunc(
+      parsed.data.usage?.prompt_tokens ?? parsed.data.usage?.total_tokens ?? 0,
+    ),
+  );
+  const costUsd = parseFiniteNonNegativeNumber(
+    gw?.gatewayCost ?? gw?.cost ?? parsed.data.usage?.cost,
+  );
+  return {
+    model: parsedModel.data,
+    vectors,
+    usage: { inputTokens, costUsd },
+  };
+}
+
+export interface GatewayCreditsOptions {
+  apiKey: string;
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+}
+
+/**
+ * Best-effort credit balance lookup for live diagnostics (`bb ai-gateway test`).
+ * Returns `null` when the key does not permit credits inspection or the
+ * endpoint returns an unrecognized shape.
+ */
+export async function fetchGatewayCredits({
+  apiKey,
+  signal,
+  fetchImpl = fetch,
+}: GatewayCreditsOptions): Promise<GatewayCredits | null> {
+  const trimmedKey = apiKey.trim();
+  if (trimmedKey.length === 0) return null;
+  let response: Response;
+  try {
+    response = await fetchImpl(AI_GATEWAY_CREDITS_URL, {
+      method: "GET",
+      signal,
+      headers: {
+        authorization: `Bearer ${trimmedKey}`,
+      },
+    });
+  } catch {
+    return null;
+  }
+  if (!response.ok) {
+    await response.body?.cancel();
+    return null;
+  }
+  let rawBody: string;
+  try {
+    rawBody = await readBoundedText(response, MAX_CREDITS_RESPONSE_BYTES);
+  } catch {
+    return null;
+  }
+  let payload: unknown;
+  try {
+    payload = JSON.parse(rawBody);
+  } catch {
+    return null;
+  }
+  if (
+    typeof payload !== "object" ||
+    payload === null ||
+    Array.isArray(payload)
+  ) {
+    return null;
+  }
+  const record = payload as Record<string, unknown>;
+  const balanceUsd = parseFiniteNonNegativeNumber(record.balance);
+  const totalUsedUsd = parseFiniteNonNegativeNumber(record.total_used);
+  if (balanceUsd === null && totalUsedUsd === null) {
+    return null;
+  }
+  return { balanceUsd, totalUsedUsd };
 }
 
 export interface GatewayListModelsOptions {

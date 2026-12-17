@@ -7,6 +7,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_MODEL, DEFAULT_TRANSCRIPTION_MODEL } from "./gateway.js";
 import plugin from "./server.js";
+import { aiGatewayServiceMethods } from "./service-contract.js";
 
 const packageRoot = dirname(fileURLToPath(import.meta.url));
 
@@ -21,6 +22,7 @@ describe("ai-gateway plugin server", () => {
   it("uses only public SDK imports and dependencies", async () => {
     const scan = await experimental_scanPublicSdkOnly(packageRoot, {
       allow: [
+        /^@get-bb\/plugin-sdk\/next$/,
         /^vitest(?:\/config)?$/,
         /^@testing-library\//,
         /^react(?:-dom)?$/,
@@ -171,7 +173,14 @@ describe("ai-gateway plugin server", () => {
             prompt: "Name this thread",
             reasoningEffort: "none",
           });
-          return { ok: true, text: "Host-resolved title" };
+          return {
+            ok: true,
+            model: DEFAULT_MODEL,
+            text: "Host-resolved title",
+            reasoning: null,
+            finishReason: "stop",
+            usage: { inputTokens: 10, outputTokens: 3, costUsd: null },
+          };
         }
         throw new Error(`Unexpected method: ${method}`);
       },
@@ -576,6 +585,299 @@ describe("ai-gateway plugin server", () => {
           detail: "Host daemon disconnected",
         }),
       ]);
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("exposes discoverable ai-gateway.v1 RPC service methods for other plugins", async () => {
+    delete process.env.AI_GATEWAY_API_KEY;
+    const audioBase64 = Buffer.from("mp3-data").toString("base64");
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: { content: '{"category":"bug"}' },
+                finish_reason: "stop",
+              },
+            ],
+            usage: { prompt_tokens: 18, completion_tokens: 5, cost: 0.00004 },
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ text: "hello transcript" }), {
+          status: 200,
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ audio: audioBase64 }), { status: 200 }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            data: [{ index: 0, embedding: [0.25, 0.75] }],
+            usage: { prompt_tokens: 3, cost: 0.000001 },
+          }),
+          { status: 200 },
+        ),
+      );
+
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "ai-gateway",
+      settings: { apiKey: "vck_shared_service_secret" },
+      sdk: {
+        system: {
+          config: async () => ({ primaryHostId: null }),
+        },
+      },
+    });
+    try {
+      await plugin(bb);
+
+      const status = await harness.behavior.callRpc(
+        aiGatewayServiceMethods.status,
+        {},
+      );
+      expect(status).toMatchObject({
+        ready: true,
+        activeSourceId: "plugin-override",
+        activeSourceLabel: "API key override",
+        defaults: {
+          textModel: DEFAULT_MODEL,
+          transcriptionModel: DEFAULT_TRANSCRIPTION_MODEL,
+          reasoningEffort: "none",
+        },
+      });
+      expect(JSON.stringify(status)).not.toContain("vck_shared_service_secret");
+
+      const completion = await harness.behavior.callRpc(
+        aiGatewayServiceMethods.complete,
+        {
+          prompt: "Classify this",
+          outputSchema: {
+            type: "object",
+            properties: { category: { type: "string" } },
+            required: ["category"],
+            additionalProperties: false,
+          },
+          schemaName: "classification",
+        },
+      );
+      expect(completion).toEqual({
+        model: DEFAULT_MODEL,
+        text: '{"category":"bug"}',
+        reasoning: null,
+        finishReason: "stop",
+        usage: { inputTokens: 18, outputTokens: 5, costUsd: 0.00004 },
+      });
+
+      const transcript = await harness.behavior.callRpc(
+        aiGatewayServiceMethods.transcribe,
+        {
+          audioBase64: "UklGRg==",
+          mediaType: "audio/wav",
+        },
+      );
+      expect(transcript).toEqual({
+        model: DEFAULT_TRANSCRIPTION_MODEL,
+        text: "hello transcript",
+      });
+
+      const speech = await harness.behavior.callRpc(
+        aiGatewayServiceMethods.speech,
+        {
+          text: "Hello from shared service",
+          voice: "coral",
+        },
+      );
+      expect(speech).toEqual({
+        model: "openai/gpt-4o-mini-tts",
+        mediaType: "audio/mpeg",
+        audioBase64,
+      });
+
+      const embedding = await harness.behavior.callRpc(
+        aiGatewayServiceMethods.embed,
+        {
+          model: "openai/text-embedding-3-small",
+          inputs: ["shared gateway"],
+        },
+      );
+      expect(embedding).toEqual({
+        model: "openai/text-embedding-3-small",
+        vectors: [[0.25, 0.75]],
+        usage: { inputTokens: 3, costUsd: 0.000001 },
+      });
+
+      await expect(
+        harness.behavior.callRpc(aiGatewayServiceMethods.complete, {}),
+      ).rejects.toThrow("Provide either prompt or messages.");
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("refuses ai-gateway.v1 calls cleanly when no API key is configured", async () => {
+    delete process.env.AI_GATEWAY_API_KEY;
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "ai-gateway",
+      sdk: {
+        system: {
+          config: async () => ({ primaryHostId: null }),
+        },
+      },
+    });
+    try {
+      await plugin(bb);
+      await expect(
+        harness.behavior.callRpc(aiGatewayServiceMethods.complete, {
+          prompt: "hello",
+        }),
+      ).rejects.toThrow("Add an API key");
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("registers the bb ai-gateway CLI with status, models, and live connection test commands", async () => {
+    delete process.env.AI_GATEWAY_API_KEY;
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: "anthropic/claude-haiku-5.5",
+                name: "Claude Haiku 5.5",
+                owned_by: "anthropic",
+                type: "language",
+              },
+              {
+                id: "openai/gpt-6-luna",
+                name: "GPT-6 Luna",
+                owned_by: "openai",
+                type: "language",
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            choices: [
+              { message: { content: "ok" }, finish_reason: "stop" },
+            ],
+            usage: { prompt_tokens: 9, completion_tokens: 1, cost: 0.00001 },
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ balance: "25.00", total_used: "1.25" }),
+          { status: 200 },
+        ),
+      );
+
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "ai-gateway",
+      settings: { apiKey: "vck_cli_secret" },
+      sdk: {
+        system: {
+          config: async () => ({ primaryHostId: null }),
+        },
+      },
+    });
+    try {
+      await plugin(bb);
+      const cli = harness.inspection.registrations.cli!;
+      expect(cli.name).toBe("ai-gateway");
+
+      const statusRes = await harness.behavior.runCli(["status", "--json"]);
+      expect(statusRes.exitCode).toBe(0);
+      const statusJson = JSON.parse(statusRes.stdout);
+      expect(statusJson).toMatchObject({
+        ok: true,
+        ready: true,
+        activeSourceId: "plugin-override",
+        activeSourceLabel: "API key override",
+      });
+      expect(statusRes.stdout).not.toContain("vck_cli_secret");
+
+      const statusText = await harness.behavior.runCli(["status"]);
+      expect(statusText.exitCode).toBe(0);
+      expect(statusText.stdout).toContain("Status: Ready");
+      expect(statusText.stdout).toContain("API key override");
+
+      const recommendedRes = await harness.behavior.runCli([
+        "models",
+        "--recommended",
+        "--task",
+        "transcription",
+      ]);
+      expect(recommendedRes.exitCode).toBe(0);
+      expect(recommendedRes.stdout).toContain(`* ${DEFAULT_TRANSCRIPTION_MODEL}`);
+
+      const modelsJsonRes = await harness.behavior.runCli([
+        "models",
+        "--query",
+        "luna",
+        "--json",
+      ]);
+      expect(modelsJsonRes.exitCode).toBe(0);
+      expect(JSON.parse(modelsJsonRes.stdout)).toMatchObject({
+        ok: true,
+        task: "text",
+        models: [
+          {
+            id: "openai/gpt-6-luna",
+            name: "GPT-6 Luna",
+            selected: false,
+          },
+        ],
+      });
+
+      const testRes = await harness.behavior.runCli(["test", "--json"]);
+      expect(testRes.exitCode).toBe(0);
+      expect(JSON.parse(testRes.stdout)).toMatchObject({
+        ok: true,
+        sourceId: "plugin-override",
+        model: DEFAULT_MODEL,
+        reply: "ok",
+        usage: { inputTokens: 9, outputTokens: 1, costUsd: 0.00001 },
+        credits: { balanceUsd: 25, totalUsedUsd: 1.25 },
+      });
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("returns a structured missing_api_key error from bb ai-gateway test when unconfigured", async () => {
+    delete process.env.AI_GATEWAY_API_KEY;
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "ai-gateway",
+      sdk: {
+        system: {
+          config: async () => ({ primaryHostId: null }),
+        },
+      },
+    });
+    try {
+      await plugin(bb);
+      const res = await harness.behavior.runCli(["test", "--json"]);
+      expect(res.exitCode).toBe(1);
+      expect(JSON.parse(res.stdout)).toMatchObject({
+        ok: false,
+        error: {
+          code: "missing_api_key",
+        },
+      });
     } finally {
       await harness.lifecycle.dispose();
     }

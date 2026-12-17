@@ -2,19 +2,26 @@ import { describe, expect, it, vi } from "vitest";
 import { gatewayModelIdSchema } from "./contract.js";
 import {
   AI_GATEWAY_CHAT_URL,
+  AI_GATEWAY_CREDITS_URL,
+  AI_GATEWAY_EMBEDDINGS_URL,
   AI_GATEWAY_MODELS_URL,
+  AI_GATEWAY_SPEECH_URL,
   AI_GATEWAY_TRANSCRIPTION_URL,
   completeWithGateway,
+  embedWithGateway,
   extractCompletionText,
   extractGatewayError,
   extractTranscriptionText,
+  fetchGatewayCredits,
   fetchGatewayModelCatalog,
   formatDisplayPath,
   inspectHostGatewayCredentials,
   normalizeAudioMediaType,
+  requestGatewayCompletion,
   resolveHostGatewayKey,
   resolvePiAuthPath,
   sanitizeErrorMessage,
+  synthesizeSpeechWithGateway,
   transcribeWithGateway,
 } from "./gateway.js";
 import {
@@ -196,9 +203,9 @@ describe("completeWithGateway", () => {
 
   it("rejects oversized responses before parsing", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response("x".repeat(300 * 1024), {
+      new Response("x".repeat(600 * 1024), {
         status: 200,
-        headers: { "content-length": String(300 * 1024) },
+        headers: { "content-length": String(600 * 1024) },
       }),
     );
 
@@ -633,5 +640,220 @@ describe("inspectHostGatewayCredentials", () => {
       found: false,
       summary: "Missing key",
     });
+  });
+});
+
+describe("requestGatewayCompletion, synthesizeSpeechWithGateway, embedWithGateway, and fetchGatewayCredits", () => {
+  it("supports systemPrompt, messages, outputSchema, serviceTier, and usage/cost extraction", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: '{"ok":true}',
+                reasoning: "checked fields",
+              },
+              finish_reason: "stop",
+            },
+          ],
+          usage: {
+            prompt_tokens: 42,
+            completion_tokens: 7,
+            cost: "0.00012",
+          },
+        }),
+        { status: 200 },
+      ),
+    );
+
+    const result = await requestGatewayCompletion({
+      apiKey: "vck_test_key",
+      model: "openai/gpt-6-luna",
+      systemPrompt: "Return JSON only.",
+      messages: [{ role: "user", content: "Ping" }],
+      reasoningEffort: "low",
+      maxTokens: 128,
+      outputSchema: {
+        type: "object",
+        properties: { ok: { type: "boolean" } },
+        required: ["ok"],
+        additionalProperties: false,
+      },
+      schemaName: "ping_result",
+      serviceTier: "priority",
+      fetchImpl: fetchMock,
+    });
+
+    expect(result).toEqual({
+      model: "openai/gpt-6-luna",
+      text: '{"ok":true}',
+      reasoning: "checked fields",
+      finishReason: "stop",
+      usage: {
+        inputTokens: 42,
+        outputTokens: 7,
+        costUsd: 0.00012,
+      },
+    });
+
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe(AI_GATEWAY_CHAT_URL);
+    expect(JSON.parse(String(init?.body))).toEqual({
+      model: "openai/gpt-6-luna",
+      messages: [
+        { role: "system", content: "Return JSON only." },
+        { role: "user", content: "Ping" },
+      ],
+      max_tokens: 128,
+      reasoning_effort: "low",
+      response_format: {
+        type: "json_schema",
+        json_schema: {
+          name: "ping_result",
+          strict: true,
+          schema: {
+            type: "object",
+            properties: { ok: { type: "boolean" } },
+            required: ["ok"],
+            additionalProperties: false,
+          },
+        },
+      },
+      providerOptions: {
+        gateway: { serviceTier: "priority" },
+      },
+    });
+  });
+
+  it("synthesizes speech through /v4/ai/speech-model and validates strict base64", async () => {
+    const validBase64 = Buffer.from("fake-mp3-bytes").toString("base64");
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ audio: validBase64 }), { status: 200 }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ audio: "not!valid!base64" }), {
+          status: 200,
+        }),
+      );
+
+    const speech = await synthesizeSpeechWithGateway({
+      apiKey: "vck_speech_key",
+      model: "openai/gpt-4o-mini-tts",
+      text: "Hello BB",
+      voice: "nova",
+      speed: 1.1,
+      outputFormat: "opus",
+      fetchImpl: fetchMock,
+    });
+    expect(speech).toEqual({
+      model: "openai/gpt-4o-mini-tts",
+      mediaType: "audio/opus",
+      audioBase64: validBase64,
+    });
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe(AI_GATEWAY_SPEECH_URL);
+    expect(init?.headers).toEqual({
+      authorization: "Bearer vck_speech_key",
+      "ai-gateway-protocol-version": "0.0.1",
+      "ai-speech-model-specification-version": "4",
+      "ai-model-id": "openai/gpt-4o-mini-tts",
+      "content-type": "application/json",
+    });
+    expect(JSON.parse(String(init?.body))).toEqual({
+      text: "Hello BB",
+      outputFormat: "opus",
+      voice: "nova",
+      speed: 1.1,
+    });
+
+    await expect(
+      synthesizeSpeechWithGateway({
+        apiKey: "vck_speech_key",
+        text: "Hello BB",
+        fetchImpl: fetchMock,
+      }),
+    ).rejects.toThrow("invalid base64 audio");
+  });
+
+  it("embeds inputs in order and validates dimensions and contiguous indices", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            data: [
+              { index: 1, embedding: [0.3, 0.4] },
+              { index: 0, embedding: [0.1, 0.2] },
+            ],
+            usage: { prompt_tokens: 12, cost: 0.00001 },
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            data: [{ index: 0, embedding: [0.1, 0.2, 0.3] }],
+          }),
+          { status: 200 },
+        ),
+      );
+
+    const embedded = await embedWithGateway({
+      apiKey: "vck_embed_key",
+      model: "openai/text-embedding-3-small",
+      inputs: ["first", "second"],
+      dimensions: 2,
+      fetchImpl: fetchMock,
+    });
+    expect(embedded).toEqual({
+      model: "openai/text-embedding-3-small",
+      vectors: [
+        [0.1, 0.2],
+        [0.3, 0.4],
+      ],
+      usage: { inputTokens: 12, costUsd: 0.00001 },
+    });
+    expect(fetchMock.mock.calls[0]![0]).toBe(AI_GATEWAY_EMBEDDINGS_URL);
+
+    await expect(
+      embedWithGateway({
+        apiKey: "vck_embed_key",
+        model: "openai/text-embedding-3-small",
+        inputs: ["first"],
+        dimensions: 2,
+        fetchImpl: fetchMock,
+      }),
+    ).rejects.toThrow("returned 3 dimensions; expected 2");
+  });
+
+  it("reads /v1/credits when available and returns null on HTTP failure", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ balance: "42.50", total_used: "7.25" }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(new Response("Forbidden", { status: 403 }));
+
+    expect(
+      await fetchGatewayCredits({
+        apiKey: "vck_credits_key",
+        fetchImpl: fetchMock,
+      }),
+    ).toEqual({ balanceUsd: 42.5, totalUsedUsd: 7.25 });
+    expect(fetchMock.mock.calls[0]![0]).toBe(AI_GATEWAY_CREDITS_URL);
+
+    expect(
+      await fetchGatewayCredits({
+        apiKey: "vck_credits_key",
+        fetchImpl: fetchMock,
+      }),
+    ).toBeNull();
   });
 });

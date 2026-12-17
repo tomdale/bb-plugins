@@ -107,6 +107,51 @@ recordings with vocabulary hints (voice input) to
 `https://ai-gateway.vercel.sh`, and Vercel bills that usage to your AI Gateway
 account.
 
+## CLI (`bb ai-gateway`)
+
+The plugin registers three `bb ai-gateway` commands (each supports `--json` and
+`--help`):
+
+```sh
+bb ai-gateway status
+bb ai-gateway models --task text --query flash
+bb ai-gateway models --recommended --task transcription
+bb ai-gateway test
+bb ai-gateway test --model openai/gpt-6-luna
+```
+
+- `bb ai-gateway status` prints readiness, the active key source, configured
+  default models, and every credential check in precedence order without
+  printing secret values.
+- `bb ai-gateway models` lists compatible `text` or `transcription` models from
+  the live catalog (cached 5 minutes; pass `--refresh` to refetch or
+  `--recommended` for the built-in curated list without a network call).
+- `bb ai-gateway test` runs a minimal live completion through the same server or
+  primary-host key path BB uses and reports latency, token usage, cost, and
+  credit balance when `/v1/credits` is available.
+
+## Shared plugin service (`ai-gateway.v1`)
+
+Other BB plugins can call Vercel AI Gateway through this plugin's discoverable
+`ai-gateway.v1` RPC service instead of duplicating key discovery and HTTP
+plumbing. Host-discovered keys stay on the primary machine and never cross RPC.
+
+Registered methods (`bb plugin rpc list --method ai-gateway.v1.status`):
+
+| Method                      | Purpose                                                                                             |
+| --------------------------- | --------------------------------------------------------------------------------------------------- |
+| `ai-gateway.v1.status`      | Readiness, active key source, default model config, and ordered credential checks (no secret data). |
+| `ai-gateway.v1.listModels`  | Compatible `text` or `transcription` models from the catalog.                                       |
+| `ai-gateway.v1.complete`    | Text, multi-turn chat, or JSON-Schema structured completion with token usage and cost.              |
+| `ai-gateway.v1.transcribe`  | Base64 audio transcription through `/v4/ai/transcription-model`.                                    |
+| `ai-gateway.v1.speech`      | Text-to-speech synthesis through `/v4/ai/speech-model` returning base64 audio and media type.       |
+| `ai-gateway.v1.embed`       | Vector embeddings through `/v1/embeddings` with dimension and index validation.                     |
+
+Next-SDK plugins can discover it using `aiGatewayV1Service` from
+`bb-plugin-ai-gateway/service-contract` (`ctx.discover(aiGatewayV1Service, { by: "status" })`),
+and classic plugins can call it with `bb.sdk.plugins.callRpc` against plugin ID
+`ai-gateway`.
+
 ## Verification and development
 
 Verify the live service through BB's built-in CLI commands:

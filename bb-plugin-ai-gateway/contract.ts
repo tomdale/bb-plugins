@@ -7,6 +7,23 @@ import {
   modelTaskSchema,
   reasoningEffortSchema,
 } from "./models.js";
+import {
+  chatMessageSchema,
+  completionUsageSchema,
+  credentialCheckSchema,
+  credentialCheckStateSchema,
+  credentialSourceIdSchema,
+  embeddingUsageSchema,
+  MAX_SERVICE_AUDIO_BASE64_CHARS,
+  MAX_SERVICE_AUDIO_BYTES,
+  MAX_SERVICE_EMBEDDING_INPUTS,
+  MAX_SERVICE_HINT_CHARS,
+  MAX_SERVICE_MESSAGES,
+  MAX_SERVICE_PROMPT_CHARS,
+  MAX_SERVICE_SPEECH_CHARS,
+  serviceTierSchema,
+  speechOutputFormatSchema,
+} from "./service-contract.js";
 
 export {
   GATEWAY_MODEL_ID_PATTERN,
@@ -23,29 +40,34 @@ export {
   type ReasoningEffort,
 } from "./models.js";
 
-export const MAX_PROMPT_CHARS = 256 * 1024;
-export const MAX_HOST_TIMEOUT_MS = 30_000;
-export const MAX_AUDIO_BYTES = 20 * 1024 * 1024;
-export const MAX_AUDIO_BASE64_CHARS = Math.ceil(MAX_AUDIO_BYTES / 3) * 4;
-export const MAX_HINT_CHARS = 4 * 1024;
+export {
+  credentialCheckSchema,
+  credentialCheckStateSchema,
+  credentialSourceIdSchema,
+  type ChatMessage,
+  type CompletionUsage,
+  type CredentialCheck,
+  type CredentialCheckState,
+  type CredentialSourceId,
+  type EmbeddingUsage,
+  type ServiceTier,
+  type SpeechOutputFormat,
+} from "./service-contract.js";
+
+export const MAX_PROMPT_CHARS = MAX_SERVICE_PROMPT_CHARS;
+export const MAX_HOST_TIMEOUT_MS = 60_000;
+export const MAX_AUDIO_BYTES = MAX_SERVICE_AUDIO_BYTES;
+export const MAX_AUDIO_BASE64_CHARS = MAX_SERVICE_AUDIO_BASE64_CHARS;
+export const MAX_HINT_CHARS = MAX_SERVICE_HINT_CHARS;
 export const MAX_TRANSCRIBE_TIMEOUT_MS = 70_000;
 
-export const credentialSourceIdSchema = z.enum([
-  "plugin-override",
-  "bb-env",
-  "server-env",
-  "host-pi-auth",
-  "host-env",
-]);
-export type CredentialSourceId = z.infer<typeof credentialSourceIdSchema>;
-
-export const credentialCheckStateSchema = z.enum([
-  "found",
-  "missing",
-  "skipped",
-  "error",
-]);
-export type CredentialCheckState = z.infer<typeof credentialCheckStateSchema>;
+export const gatewayCreditsSchema = z
+  .object({
+    balanceUsd: z.number().nullable(),
+    totalUsedUsd: z.number().nullable(),
+  })
+  .strict();
+export type GatewayCredits = z.infer<typeof gatewayCreditsSchema>;
 
 export const hostCredentialProbeSchema = z
   .object({
@@ -68,20 +90,6 @@ export type HostCredentialsInspection = z.infer<
   typeof hostCredentialsInspectionSchema
 >;
 
-export const credentialCheckSchema = z
-  .object({
-    id: credentialSourceIdSchema,
-    label: z.string().min(1).max(120),
-    location: z.string().min(1).max(400),
-    state: credentialCheckStateSchema,
-    found: z.boolean(),
-    active: z.boolean(),
-    summary: z.string().min(1).max(120),
-    detail: z.string().max(240).nullable(),
-  })
-  .strict();
-export type CredentialCheck = z.infer<typeof credentialCheckSchema>;
-
 export const credentialsInspectionSchema = z
   .object({
     ready: z.boolean(),
@@ -101,6 +109,54 @@ export const hostTextOutputSchema = z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(false), message: z.string().min(1) }).strict(),
 ]);
 
+export const hostCompleteOutputSchema = z.discriminatedUnion("ok", [
+  z
+    .object({
+      ok: z.literal(true),
+      model: gatewayModelIdSchema,
+      text: z.string(),
+      reasoning: z.string().nullable(),
+      finishReason: z.string().nullable(),
+      usage: completionUsageSchema,
+    })
+    .strict(),
+  z.object({ ok: z.literal(false), message: z.string().min(1) }).strict(),
+]);
+
+export const hostSpeechOutputSchema = z.discriminatedUnion("ok", [
+  z
+    .object({
+      ok: z.literal(true),
+      model: gatewayModelIdSchema,
+      mediaType: z.string().min(1).max(64),
+      audioBase64: z.string().min(1),
+    })
+    .strict(),
+  z.object({ ok: z.literal(false), message: z.string().min(1) }).strict(),
+]);
+
+export const hostEmbedOutputSchema = z.discriminatedUnion("ok", [
+  z
+    .object({
+      ok: z.literal(true),
+      model: gatewayModelIdSchema,
+      vectors: z.array(z.array(z.number())),
+      usage: embeddingUsageSchema,
+    })
+    .strict(),
+  z.object({ ok: z.literal(false), message: z.string().min(1) }).strict(),
+]);
+
+export const hostCreditsOutputSchema = z.discriminatedUnion("ok", [
+  z
+    .object({
+      ok: z.literal(true),
+      credits: gatewayCreditsSchema.nullable(),
+    })
+    .strict(),
+  z.object({ ok: z.literal(false), message: z.string().min(1) }).strict(),
+]);
+
 export const hostModelsOutputSchema = z.discriminatedUnion("ok", [
   z
     .object({
@@ -117,12 +173,25 @@ export const hostContract = defineRpcContract({
     input: z
       .object({
         model: gatewayModelIdSchema,
-        prompt: z.string().min(1).max(MAX_PROMPT_CHARS),
+        prompt: z.string().min(1).max(MAX_PROMPT_CHARS).optional(),
+        messages: z
+          .array(chatMessageSchema)
+          .min(1)
+          .max(MAX_SERVICE_MESSAGES)
+          .optional(),
+        systemPrompt: z.string().min(1).max(MAX_PROMPT_CHARS).optional(),
         reasoningEffort: reasoningEffortSchema,
+        maxTokens: z.number().int().min(1).max(16_384).optional(),
+        outputSchema: z.record(z.string(), z.unknown()).optional(),
+        schemaName: z
+          .string()
+          .regex(/^[A-Za-z0-9_-]{1,64}$/)
+          .optional(),
+        serviceTier: serviceTierSchema.optional(),
         timeoutMs: z.number().int().positive().max(MAX_HOST_TIMEOUT_MS),
       })
       .strict(),
-    output: hostTextOutputSchema,
+    output: hostCompleteOutputSchema,
   },
   transcribe: {
     input: z
@@ -135,6 +204,42 @@ export const hostContract = defineRpcContract({
       })
       .strict(),
     output: hostTextOutputSchema,
+  },
+  speech: {
+    input: z
+      .object({
+        model: gatewayModelIdSchema,
+        text: z.string().min(1).max(MAX_SERVICE_SPEECH_CHARS),
+        voice: z.string().min(1).max(120).optional(),
+        speed: z.number().min(0.25).max(4).optional(),
+        outputFormat: speechOutputFormatSchema,
+        timeoutMs: z.number().int().positive().max(MAX_HOST_TIMEOUT_MS),
+      })
+      .strict(),
+    output: hostSpeechOutputSchema,
+  },
+  embed: {
+    input: z
+      .object({
+        model: gatewayModelIdSchema,
+        inputs: z
+          .array(z.string().min(1).max(MAX_PROMPT_CHARS))
+          .min(1)
+          .max(MAX_SERVICE_EMBEDDING_INPUTS),
+        dimensions: z.number().int().min(1).max(16_384).optional(),
+        timeoutMs: z.number().int().positive().max(MAX_HOST_TIMEOUT_MS),
+      })
+      .strict(),
+    output: hostEmbedOutputSchema,
+  },
+  credits: {
+    experimental_retryable: true,
+    input: z
+      .object({
+        timeoutMs: z.number().int().positive().max(MAX_HOST_TIMEOUT_MS),
+      })
+      .strict(),
+    output: hostCreditsOutputSchema,
   },
   listModels: {
     experimental_retryable: true,

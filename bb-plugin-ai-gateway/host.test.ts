@@ -81,7 +81,15 @@ describe("host entry", () => {
       });
       expect(completion).toEqual({
         ok: true,
+        model: "google/gemini-2.5-flash-lite",
         text: "Configure AI Gateway service",
+        reasoning: null,
+        finishReason: null,
+        usage: {
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: null,
+        },
       });
       expect(fetchSpy).toHaveBeenCalledTimes(1);
     } finally {
@@ -251,6 +259,71 @@ describe("host entry", () => {
         summary: "Not set",
       });
       expect(JSON.stringify(report)).not.toContain("vck_secret_host_key");
+    } finally {
+      await harness.experimental_dispose();
+    }
+  });
+
+  it("synthesizes speech, embeds vectors, and reads credits using the host key", async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "bb-ai-gateway-host-"));
+    process.env.PI_CODING_AGENT_DIR = tempDir;
+    process.env.AI_GATEWAY_API_KEY = "vck_host_service_secret";
+
+    const audioBase64 = Buffer.from("host-audio").toString("base64");
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ audio: audioBase64 }), { status: 200 }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            data: [{ index: 0, embedding: [0.5, -0.5] }],
+            usage: { prompt_tokens: 4 },
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ balance: "19.50", total_used: "0.50" }),
+          { status: 200 },
+        ),
+      );
+
+    const harness = experimental_createHostEntryHarness(hostEntry);
+    try {
+      const speech = await harness.experimental_call("speech", {
+        model: "openai/gpt-4o-mini-tts",
+        text: "Hello host",
+        outputFormat: "mp3",
+        timeoutMs: 5_000,
+      });
+      expect(speech).toEqual({
+        ok: true,
+        model: "openai/gpt-4o-mini-tts",
+        mediaType: "audio/mpeg",
+        audioBase64,
+      });
+
+      const embed = await harness.experimental_call("embed", {
+        model: "openai/text-embedding-3-small",
+        inputs: ["hello"],
+        timeoutMs: 5_000,
+      });
+      expect(embed).toEqual({
+        ok: true,
+        model: "openai/text-embedding-3-small",
+        vectors: [[0.5, -0.5]],
+        usage: { inputTokens: 4, costUsd: null },
+      });
+
+      const credits = await harness.experimental_call("credits", {
+        timeoutMs: 5_000,
+      });
+      expect(credits).toEqual({
+        ok: true,
+        credits: { balanceUsd: 19.5, totalUsedUsd: 0.5 },
+      });
     } finally {
       await harness.experimental_dispose();
     }
