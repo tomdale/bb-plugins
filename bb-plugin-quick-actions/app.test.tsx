@@ -213,7 +213,7 @@ async function renderQuickActions({
     expect(slot.inspection.rpcCalls.some((call) => call.method === "ringActions")).toBe(true),
   );
   await act(async () => undefined);
-  if (sanitizeTriggerForTest(settings.trigger) === "hold-option") {
+  if (sanitizeTriggerForTest(settings.trigger) !== "corner") {
     await waitFor(() =>
       expect(document.querySelector(".qa-hold")).not.toBeNull(),
     );
@@ -227,7 +227,8 @@ async function renderQuickActions({
 }
 
 function sanitizeTriggerForTest(value: unknown) {
-  return value === "corner" ? "corner" : "hold-option";
+  if (value === "corner" || value === "double-press") return value;
+  return "hold-option";
 }
 
 async function openMenu(trigger: HTMLElement) {
@@ -1328,6 +1329,233 @@ describe("Quick Actions overlay", () => {
         await holdOptionAt(at);
         expect(ring()).not.toBeNull();
         slot.lifecycle.unmount();
+      });
+    });
+
+    describe("double-press and chords", () => {
+      const doublePress = { trigger: "double-press" } as const;
+      const at = { clientX: 400, clientY: 300 };
+
+      async function tapKey(
+        init: KeyboardEventInit,
+        holdMs = 0,
+      ) {
+        await act(async () => {
+          fireEvent.keyDown(window, init);
+        });
+        if (holdMs > 0) {
+          await act(async () => {
+            await new Promise((resolve) => setTimeout(resolve, holdMs));
+          });
+        }
+        await act(async () => {
+          fireEvent.keyUp(window, { ...init, altKey: false, metaKey: false, shiftKey: false, ctrlKey: false });
+        });
+      }
+
+      async function doublePressLeftOption(
+        point: { clientX: number; clientY: number } = at,
+        { release = true }: { release?: boolean } = {},
+      ) {
+        fireEvent.pointerMove(window, point);
+        await tapKey({ key: "Alt", code: "AltLeft", altKey: true });
+        await act(async () => {
+          fireEvent.keyDown(window, { key: "Alt", code: "AltLeft", altKey: true });
+        });
+        if (release) {
+          await act(async () => {
+            fireEvent.keyUp(window, { key: "Alt", code: "AltLeft", altKey: false });
+          });
+        }
+      }
+
+      it("opens on the second Left Option keydown, stays open when released in the hub, and runs on click", async () => {
+        const { slot, runs } = await renderQuickActions({ settings: { ...doublePress } });
+        expect(
+          slot.queryByRole("button", { name: "Open quick actions" }),
+        ).toBeNull();
+        expect(document.querySelector(".qa-hold")).toHaveAttribute(
+          "data-trigger",
+          "double-press",
+        );
+
+        await doublePressLeftOption(at, { release: false });
+        expect(ring()).not.toBeNull();
+        expect(ring()?.style.left).toBe("400px");
+        expect(ring()?.style.top).toBe("300px");
+        expect(document.querySelector(".qa-dim")).toHaveAttribute("data-state", "on");
+
+        // Releasing in the hub leaves the ring open for a click on the disc.
+        await act(async () => {
+          fireEvent.keyUp(window, { key: "Alt", code: "AltLeft", altKey: false });
+        });
+        await advance(400);
+        expect(ring()).not.toBeNull();
+        for (const run of runs.values()) expect(run).not.toHaveBeenCalled();
+
+        await pointAt({ clientX: 400, clientY: 240 });
+        const base = document.querySelector<HTMLElement>(".qa-ring-base");
+        await act(async () => {
+          fireEvent.pointerDown(base!);
+          fireEvent.click(base!);
+        });
+        expect(runs.get("bb--core/archive")).toHaveBeenCalledOnce();
+        slot.lifecycle.unmount();
+      });
+
+      it("runs the selection immediately when the second press is held, aimed outside the hub, and released", async () => {
+        const { slot, runs } = await renderQuickActions({ settings: { ...doublePress } });
+        await doublePressLeftOption(at, { release: false });
+        await pointAt({ clientX: 400, clientY: 240 });
+        await act(async () => {
+          fireEvent.keyUp(window, { key: "Alt", code: "AltLeft", altKey: false });
+        });
+        expect(runs.get("bb--core/archive")).toHaveBeenCalledOnce();
+        await advance(400);
+        expect(ring()).toBeNull();
+        slot.lifecycle.unmount();
+      });
+
+      it("does not open on a single Option hold or Right Option when configured for Left Option", async () => {
+        const { slot } = await renderQuickActions({
+          settings: { ...doublePress, doublePressKey: "left-option" },
+        });
+        // Holding Left Option once does not trigger hold-option.
+        fireEvent.pointerMove(window, at);
+        await act(async () => {
+          fireEvent.keyDown(window, { key: "Alt", code: "AltLeft", altKey: true });
+        });
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 260));
+        });
+        expect(ring()).toBeNull();
+        await act(async () => {
+          fireEvent.keyUp(window, { key: "Alt", code: "AltLeft", altKey: false });
+        });
+
+        // Double-pressing Right Option does not trigger Left Option.
+        await tapKey({ key: "Alt", code: "AltRight", altKey: true });
+        await tapKey({ key: "Alt", code: "AltRight", altKey: true });
+        expect(ring()).toBeNull();
+        slot.lifecycle.unmount();
+      });
+
+      it("respects doublePressDelayMs", async () => {
+        const { slot } = await renderQuickActions({
+          settings: { ...doublePress, doublePressDelayMs: 120 },
+        });
+        fireEvent.pointerMove(window, at);
+        await tapKey({ key: "Alt", code: "AltLeft", altKey: true });
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 160));
+        });
+        await act(async () => {
+          fireEvent.keyDown(window, { key: "Alt", code: "AltLeft", altKey: true });
+        });
+        expect(ring()).toBeNull();
+        // A quick follow-up tap within 120ms now opens it.
+        await act(async () => {
+          fireEvent.keyUp(window, { key: "Alt", code: "AltLeft", altKey: false });
+        });
+        await act(async () => {
+          fireEvent.keyDown(window, { key: "Alt", code: "AltLeft", altKey: true });
+        });
+        expect(ring()).not.toBeNull();
+        slot.lifecycle.unmount();
+      });
+
+      it("ignores Option+key chords, Option-clicks, and pointer positions outside a thread pane", async () => {
+        const { slot } = await renderQuickActions({ settings: { ...doublePress } });
+        fireEvent.pointerMove(window, at);
+
+        // Option+ArrowLeft twice quickly never opens the ring.
+        await act(async () => {
+          fireEvent.keyDown(window, { key: "Alt", code: "AltLeft", altKey: true });
+          fireEvent.keyDown(window, { key: "ArrowLeft", code: "ArrowLeft", altKey: true });
+          fireEvent.keyUp(window, { key: "ArrowLeft", code: "ArrowLeft", altKey: true });
+          fireEvent.keyUp(window, { key: "Alt", code: "AltLeft", altKey: false });
+          fireEvent.keyDown(window, { key: "Alt", code: "AltLeft", altKey: true });
+          fireEvent.keyDown(window, { key: "ArrowLeft", code: "ArrowLeft", altKey: true });
+          fireEvent.keyUp(window, { key: "ArrowLeft", code: "ArrowLeft", altKey: true });
+          fireEvent.keyUp(window, { key: "Alt", code: "AltLeft", altKey: false });
+        });
+        expect(ring()).toBeNull();
+
+        // Option-click twice quickly never opens the ring.
+        await act(async () => {
+          fireEvent.keyDown(window, { key: "Alt", code: "AltLeft", altKey: true });
+          fireEvent.pointerDown(timeline, at);
+          fireEvent.keyUp(window, { key: "Alt", code: "AltLeft", altKey: false });
+          fireEvent.keyDown(window, { key: "Alt", code: "AltLeft", altKey: true });
+          fireEvent.keyUp(window, { key: "Alt", code: "AltLeft", altKey: false });
+        });
+        expect(ring()).toBeNull();
+
+        // Over the sidebar never opens the ring.
+        await doublePressLeftOption({ clientX: 100, clientY: 300 });
+        expect(ring()).toBeNull();
+        slot.lifecycle.unmount();
+      });
+
+      it("closes on a second double-press while open, on Escape, or when typing", async () => {
+        const { slot, runs } = await renderQuickActions({ settings: { ...doublePress } });
+        await doublePressLeftOption(at);
+        expect(ring()).not.toBeNull();
+
+        // A second double-press toggles the sticky ring closed without running anything.
+        await doublePressLeftOption(at);
+        await advance(400);
+        expect(ring()).toBeNull();
+        for (const run of runs.values()) expect(run).not.toHaveBeenCalled();
+
+        // Typing removes it in the same frame.
+        await doublePressLeftOption(at);
+        expect(ring()).not.toBeNull();
+        await act(async () => {
+          fireEvent.keyDown(window, { key: "a", code: "KeyA" });
+        });
+        expect(ring()).toBeNull();
+        expect(document.querySelector(".qa-dim")).toHaveAttribute("data-state", "instant");
+        slot.lifecycle.unmount();
+      });
+
+      it("supports custom multi-step chords such as AltLeft Space and Meta+K Meta+K", async () => {
+        const first = await renderQuickActions({
+          settings: {
+            ...doublePress,
+            doublePressKey: "custom",
+            doublePressChord: "AltLeft Space",
+          },
+        });
+        fireEvent.pointerMove(window, at);
+        await tapKey({ key: "Alt", code: "AltLeft", altKey: true });
+        await act(async () => {
+          fireEvent.keyDown(window, { key: " ", code: "Space" });
+        });
+        expect(ring()).not.toBeNull();
+        await pointAt({ clientX: 400, clientY: 240 });
+        await act(async () => {
+          fireEvent.keyUp(window, { key: " ", code: "Space" });
+        });
+        expect(first.runs.get("bb--core/archive")).toHaveBeenCalledOnce();
+        first.slot.lifecycle.unmount();
+
+        const second = await renderQuickActions({
+          settings: {
+            ...doublePress,
+            doublePressKey: "custom",
+            doublePressChord: "Meta+K Meta+K",
+          },
+        });
+        fireEvent.pointerMove(window, at);
+        await act(async () => {
+          fireEvent.keyDown(window, { key: "Meta", code: "MetaLeft", metaKey: true });
+          fireEvent.keyDown(window, { key: "k", code: "KeyK", metaKey: true });
+          fireEvent.keyUp(window, { key: "k", code: "KeyK", metaKey: true });
+          fireEvent.keyDown(window, { key: "k", code: "KeyK", metaKey: true });
+        });
+        expect(ring()).not.toBeNull();
+        second.slot.lifecycle.unmount();
       });
     });
 

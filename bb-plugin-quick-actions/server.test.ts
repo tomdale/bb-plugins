@@ -46,3 +46,24 @@ describe("ring actions", () => {
     ]);
   });
 });
+
+describe("trigger settings", () => {
+  it("defines double-press trigger, key, chord, and delay settings with validation", async () => {
+    const { harness } = await setup();
+    await harness.setSettings({
+      trigger: "double-press",
+      doublePressKey: "left-option",
+      doublePressChord: "AltLeft Space",
+      doublePressDelayMs: 250,
+    });
+    await expect(
+      harness.setSettings({ doublePressChord: "not valid +" }),
+    ).rejects.toThrow();
+    await expect(
+      harness.setSettings({ doublePressDelayMs: 50 }),
+    ).rejects.toThrow();
+    await expect(
+      harness.setSettings({ doublePressDelayMs: 2000 }),
+    ).rejects.toThrow();
+  });
+});

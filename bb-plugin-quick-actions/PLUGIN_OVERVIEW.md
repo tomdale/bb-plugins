@@ -1,11 +1,11 @@
 Quick Actions puts thread actions in a radial menu at the pointer. Holding
-Option over a thread pane opens a labelled ring centred on the cursor over a
-slight window dim,
-and releasing Option runs the action the pointer points toward, so archiving
-happens where the hand already is. Releasing in the hub cancels.
-Right-clicking a thread pane opens the same ring in place of the browser's
-menu, except on fields, links, media, and selected text, which keep theirs. A
-corner button can replace the Option hold as the trigger.
+Option over a thread pane, double-pressing a configured key or chord (such as
+Left Option), or right-clicking the pane opens a labelled ring centred on the
+cursor over a dimmed window. Releasing Option or a held double-press outside
+the hub runs the action the pointer points toward; releasing a double-press or
+right-click in the hub leaves the ring open for a click. Right-clicks on
+fields, links, media, and selected text keep the browser's menu. A corner
+button can replace the keyboard trigger.
 
 The menu runs the BB thread actions you choose in its Actions settings,
 which show the ring beside its actions in order: BB's Archive, Pin, Mark read

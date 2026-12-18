@@ -1,4 +1,15 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { z } from "zod";
+import {
+  DEFAULT_DOUBLE_PRESS_CHORD,
+  DEFAULT_DOUBLE_PRESS_DELAY_MS,
+  DEFAULT_DOUBLE_PRESS_KEY,
+  DOUBLE_PRESS_KEY_LABELS,
+  DOUBLE_PRESS_KEYS,
+  MAX_DOUBLE_PRESS_DELAY_MS,
+  MIN_DOUBLE_PRESS_DELAY_MS,
+  parseChord,
+} from "./chord";
 import {
   RING_ACTIONS_CHANNEL,
   rpcContract,
@@ -13,12 +24,43 @@ export default async function plugin(bb: BbPluginApi) {
     trigger: {
       type: "select",
       label: "Menu trigger",
-      options: ["hold-option", "corner"],
+      options: ["hold-option", "double-press", "corner"],
       experimental_optionLabels: {
         "hold-option": "Hold Option at the pointer",
+        "double-press": "Double-press at the pointer",
         corner: "Corner button",
       },
       default: "hold-option",
+    },
+    doublePressKey: {
+      type: "select",
+      label: "Double-press key",
+      options: [...DOUBLE_PRESS_KEYS],
+      experimental_optionLabels: DOUBLE_PRESS_KEY_LABELS,
+      default: DEFAULT_DOUBLE_PRESS_KEY,
+    },
+    doublePressChord: {
+      type: "string",
+      label: "Custom chord",
+      description:
+        "Space-separated presses when Double-press key is Custom chord, such as AltLeft Space or Meta+K Meta+K.",
+      default: DEFAULT_DOUBLE_PRESS_CHORD,
+      experimental_schema: z
+        .string()
+        .refine(
+          (value) => parseChord(value) !== null,
+          "Use space-separated presses like AltLeft AltLeft, AltLeft Space, or Meta+K Meta+K.",
+        ),
+    },
+    doublePressDelayMs: {
+      type: "number",
+      label: "Double-press delay (ms)",
+      default: DEFAULT_DOUBLE_PRESS_DELAY_MS,
+      experimental_schema: z
+        .number()
+        .int()
+        .min(MIN_DOUBLE_PRESS_DELAY_MS)
+        .max(MAX_DOUBLE_PRESS_DELAY_MS),
     },
     rightClick: {
       type: "boolean",

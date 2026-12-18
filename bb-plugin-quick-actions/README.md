@@ -1,35 +1,44 @@
 # Quick Actions
 
 Quick Actions puts archive, pin, mark unread, and copy link within reach of the
-thread you just finished. Hold Option over a thread, or right-click it, and the
-radial menu springs open at the pointer, where the cursor already is. Every
-action in the menu is a BB thread action, and you choose which ones it shows,
-including actions other plugins register, such as Workstreams' Snooze.
+thread you just finished. Hold Option over a thread, double-press a key or
+chord, or right-click it, and the radial menu springs open at the pointer, where
+the cursor already is. Every action in the menu is a BB thread action, and you
+choose which ones it shows, including actions other plugins register, such as
+Workstreams' Snooze.
 
 ## Trigger
 
 - **Hold Option at the pointer:** the default. Holding Option for 200ms with
   the pointer over a thread's timeline or composer opens a ring of actions
-  centred exactly on the cursor, each with its icon and name, with the
-  thread's name above it, and dims the window slightly behind it. Over the
-  sidebar, the title bar, or the window controls, Option does nothing, so
-  Option-clicks there behave as usual. The hub in the middle selects
-  nothing; moving the pointer out of it selects the action in that direction,
-  shown by a quiet tile and a label that grows slightly. A chevron at an
-  action's rim marks a second level: selecting it grows an outer band of
-  choices out of its slice (see Choices).
-  Releasing Option runs
+  centred on the cursor, each with its icon and name, with the thread's name
+  above it, and dims the window behind it. Over the sidebar, the title bar, or
+  the window controls, Option does nothing, so Option-clicks there behave as
+  usual. The hub in the middle selects nothing; moving the pointer out of it
+  selects the action in that direction, shown by a quiet tile and a label that
+  grows. A chevron at an action's rim marks a second level: selecting it grows
+  an outer band of choices out of its slice (see Choices). Releasing Option runs
   the selection; releasing in the hub cancels, and releasing on an unavailable
   action shakes the ring and says why. Clicking the ring runs the selection
   too. Escape or a press outside the ring cancels. Quick Option-letter accents
   such as ⌥e pass through untouched, and any other keypress removes the ring
   at once so typing is never interrupted; Shift, Command, and Control do not.
   The ring sizes itself to fit its labels, for up to ten actions.
-- **Corner button:** the earlier floating trigger, anchored to the composer's
-  corner.
+- **Double-press at the pointer:** opens the same ring on the second press of
+  the configured key (Left Option by default, or Right/Either Option, Command,
+  Shift, or Control) or on the final press of a custom chord, when each step
+  completes within the configured delay (350ms by default). Releasing the final
+  key outside the hub runs the selection; releasing in the hub leaves the ring
+  open so a click on the disc or band runs it, and double-pressing again closes
+  it. Other keys and clicks break an in-progress tap, so shortcuts like ⌥← and
+  Option-clicks pass through untouched. With **Double-press key** set to
+  **Custom chord**, **Custom chord** accepts up to four space-separated presses
+  joined with `+` within each press, such as `AltLeft Space`, `Meta+K Meta+K`,
+  or `AltLeft+ShiftLeft AltLeft+ShiftLeft`.
+- **Corner button:** the floating trigger anchored to the composer's corner.
 
 Choose between them with **Settings → Plugins → Quick Actions → Menu trigger**
-or `bb plugin config quick-actions set trigger corner`.
+or `bb plugin config quick-actions set trigger double-press`.
 
 Near a window edge the pie stays centred on the cursor and the window clips
 the slices, and the band of choices, that fall outside it.
@@ -57,12 +66,20 @@ menu** or `bb plugin config quick-actions set rightClick false`.
 Open **Settings → Plugins → Quick Actions** to choose the trigger, the menu
 corner and motion, and the ring's actions (see Actions).
 
-- **Menu trigger:** Hold Option at the pointer (default) or Corner button.
-- **Right-click opens the menu:** On by default, with either trigger.
+- **Menu trigger:** Hold Option at the pointer (default), Double-press at the
+  pointer, or Corner button.
+- **Double-press key:** Left Option (default), Right Option, Either Option,
+  Left/Right/Either Command, Shift, or Control, or Custom chord. Applies to the
+  double-press trigger only.
+- **Custom chord:** Space-separated presses when Double-press key is Custom
+  chord (default `AltLeft AltLeft`), such as `AltLeft Space` or `Meta+K Meta+K`.
+- **Double-press delay (ms):** Maximum time allowed between presses, from 100
+  to 1500ms (default 350). Applies to the double-press trigger only.
+- **Right-click opens the menu:** On by default, with any trigger.
 - **Menu corner:** Bottom left (default), Bottom right, Top left, or Top right.
   Applies to the corner trigger only.
 - **Menu motion:** Ring bloom (default) or Arc spring. Applies to the corner
-  trigger only; the hold-Option fan always uses the pie spring.
+  trigger only; the pointer ring uses the pie spring.
 - **Debug hover regions:** Off by default. Draws the circular core and radial
   hit corridors of the corner trigger without changing pointer behavior.
 
@@ -70,6 +87,9 @@ Inspect or change these values from a terminal:
 
 ```sh
 bb plugin config quick-actions --json
+bb plugin config quick-actions set trigger double-press
+bb plugin config quick-actions set doublePressKey left-option
+bb plugin config quick-actions set doublePressDelayMs 300
 bb plugin config quick-actions set corner bottom-right
 bb plugin config quick-actions set motion arc
 bb plugin config quick-actions set debugRegions true

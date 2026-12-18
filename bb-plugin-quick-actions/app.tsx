@@ -31,8 +31,13 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { PointerPie, type PieOption } from "./pointer-pie";
+import { PointerPie, type DoublePressConfig, type PieOption } from "./pointer-pie";
 import { ActionsSettings } from "./actions-settings";
+import {
+  resolveDoublePressChord,
+  sanitizeDoublePressDelayMs,
+  sanitizeDoublePressKey,
+} from "./chord";
 import { useRingActions } from "./use-ring-actions";
 import {
   actionCssVariables,
@@ -244,9 +249,28 @@ const QuickActionsMenu = memo(function QuickActionsMenu({
   const motion = sanitizeMotion(settings.values?.motion);
   const trigger = sanitizeTrigger(settings.values?.trigger);
   const holdOption = trigger === "hold-option";
+  const cornerTrigger = trigger === "corner";
+  const doublePressKey = sanitizeDoublePressKey(settings.values?.doublePressKey);
+  const doublePressChordSetting = settings.values?.doublePressChord;
+  const doublePressDelayMs = sanitizeDoublePressDelayMs(
+    settings.values?.doublePressDelayMs,
+  );
+  const doublePress = useMemo<DoublePressConfig | null>(
+    () =>
+      trigger === "double-press"
+        ? {
+            steps: resolveDoublePressChord(
+              doublePressKey,
+              doublePressChordSetting,
+            ),
+            delayMs: doublePressDelayMs,
+          }
+        : null,
+    [trigger, doublePressKey, doublePressChordSetting, doublePressDelayMs],
+  );
   const rightClick = sanitizeRightClick(settings.values?.rightClick);
   const debugRegions = settings.values?.debugRegions === true;
-  const position = useMenuPosition(corner, targetThreadId, !holdOption);
+  const position = useMenuPosition(corner, targetThreadId, cornerTrigger);
   const restoringFocusRef = useRef(false);
   const [pinned, setPinned] = useState(false);
   const [requestedOpen, setRequestedOpen] = useState(false);
@@ -360,13 +384,15 @@ const QuickActionsMenu = memo(function QuickActionsMenu({
   };
 
   const ring =
-    holdOption || rightClick ? (
+    holdOption || doublePress !== null || rightClick ? (
       <PointerPie
         title={threadTitle}
         threadKey={targetThreadId}
         actions={actions}
         canOpen={canOpen}
+        trigger={trigger}
         holdOption={holdOption}
+        doublePress={doublePress}
         rightClick={rightClick}
         busy={pending !== null}
         onRun={runHoldAction}
@@ -379,7 +405,7 @@ const QuickActionsMenu = memo(function QuickActionsMenu({
       />
     ) : null;
 
-  return holdOption ? (
+  return !cornerTrigger ? (
     ring
   ) : (
     <>

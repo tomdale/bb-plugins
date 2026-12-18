@@ -23,6 +23,7 @@ describe("settings sanitization", () => {
     expect(sanitizeMotion(null)).toBe("ring");
     expect(sanitizeTrigger("spotlight")).toBe("hold-option");
     expect(sanitizeTrigger(undefined)).toBe("hold-option");
+    expect(sanitizeTrigger("double-press")).toBe("double-press");
     expect(sanitizeTrigger("corner")).toBe("corner");
   });
 });

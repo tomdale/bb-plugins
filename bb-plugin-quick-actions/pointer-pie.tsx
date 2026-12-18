@@ -2,6 +2,12 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import type { CSSProperties, ReactNode } from "react";
 import { Icon } from "@/components/ui/icon";
 import {
+  ChordMatcher,
+  matchesStepRelease,
+  type ChordStep,
+} from "./chord";
+import type { QuickActionTrigger } from "./motion";
+import {
   RING_DEAD_ZONE_PX,
   RING_MAX_ACTIONS,
   RingPie,
@@ -10,6 +16,11 @@ import {
   type RingCloseKind,
 } from "./ring-pie";
 import { RingBand } from "./ring-band";
+
+export type DoublePressConfig = {
+  steps: readonly ChordStep[];
+  delayMs: number;
+};
 
 /** One choice in an action's outer band, such as a Snooze preset. */
 export type PieOption = {
@@ -185,8 +196,8 @@ const prefersReducedMotion = () =>
 
 type OpenRing = {
   key: number;
-  /** What opened the ring: holding Option, or a right-click. */
-  source: "hold" | "context";
+  /** What opened the ring: holding Option, double-press/chord, or a right-click. */
+  source: "hold" | "double-press" | "context";
   /** The button of the right-click that opened the ring, while still held. */
   releaseButton: number | null;
   x: number;
@@ -284,10 +295,14 @@ const TITLE_GAP_PX = 10;
 
 /**
  * A ring of thread actions centred exactly on the pointer over a thread pane,
- * opened by holding Option, by right-clicking, or both.
+ * opened by holding Option, by a double-press or chord, by right-clicking, or
+ * a combination.
  *
  * Holding Option for 200ms opens it, which keeps Option-letter accents (⌥e)
  * intact, and releasing Option runs the selection or closes from the centre.
+ * Double-pressing the configured key (or chord) opens it on the final keydown:
+ * releasing outside the hub runs the selection, releasing in the hub leaves
+ * the ring open for a click on the disc, and double-pressing again closes it.
  * A right-click opens it in place of the browser's menu, except on fields,
  * links, media, selected text, and anything with its own menu. Releasing the
  * button outside the hub runs the selection; releasing in the hub leaves the
@@ -305,7 +320,9 @@ export function PointerPie({
   threadKey,
   actions,
   canOpen,
+  trigger,
   holdOption,
+  doublePress,
   rightClick,
   busy,
   onRun,
@@ -315,8 +332,12 @@ export function PointerPie({
   title: string | null;
   /** Identifies that thread, so a right-click can wait for a pane switch. */
   threadKey: string;
+  /** Active Menu trigger setting, exposed on the overlay root. */
+  trigger: QuickActionTrigger;
   /** Holding Option opens the ring. */
   holdOption: boolean;
+  /** Double-press / chord configuration when trigger is double-press. */
+  doublePress: DoublePressConfig | null;
   /** Right-clicking a thread pane opens the ring. */
   rightClick: boolean;
   actions: readonly PieAction[];
@@ -715,11 +736,19 @@ export function PointerPie({
     }
     let holdTimer: ReturnType<typeof setTimeout> | null = null;
     let held = false;
+    const matcher = doublePress
+      ? new ChordMatcher(doublePress.steps, doublePress.delayMs)
+      : null;
+    let opening: { key: number; step: ChordStep } | null = null;
     const clearHold = () => {
       if (holdTimer !== null) clearTimeout(holdTimer);
       holdTimer = null;
     };
     const isOpen = () => engineRef.current !== null && !engineRef.current.closing;
+    const hasOpenDialog = () =>
+      document.querySelector(
+        '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]',
+      ) !== null;
     const onKeyDown = (event: KeyboardEvent) => {
       if (
         event.key === "Alt" &&
@@ -733,13 +762,7 @@ export function PointerPie({
         event.preventDefault();
         if (held || event.repeat) return;
         // A dialog owns the keyboard while it is open.
-        if (
-          document.querySelector(
-            '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]',
-          )
-        ) {
-          return;
-        }
+        if (hasOpenDialog()) return;
         held = true;
         clearHold();
         holdTimer = setTimeout(() => {
@@ -751,42 +774,101 @@ export function PointerPie({
         }, HOLD_OPTION_DELAY_MS);
         return;
       }
+
+      if (isOpen() && event.key === "Escape") {
+        event.preventDefault();
+        held = false;
+        clearHold();
+        opening = null;
+        matcher?.resetProgress();
+        closeRing("cancel");
+        return;
+      }
+
+      if (matcher && !(isOpen() && ringRef.current?.source === "context")) {
+        const match = matcher.onKeyDown(event, performance.now());
+        if (match.kind === "trigger") {
+          if (isOpen() && ringRef.current?.source === "double-press") {
+            event.preventDefault();
+            opening = null;
+            closeRing("cancel");
+            return;
+          }
+          if (!isOpen() && !hasOpenDialog()) {
+            const { x, y } = pointer.current;
+            if (isOverThreadPane(x, y)) {
+              event.preventDefault();
+              if (openAt(x, y, "double-press")) {
+                opening = { key: keyRef.current, step: match.step };
+              }
+            }
+          }
+          return;
+        }
+      }
+
       if (!held && !isOpen()) return;
       if (event.key === "Escape") {
         event.preventDefault();
         held = false;
         clearHold();
+        opening = null;
+        matcher?.resetProgress();
         closeRing("cancel");
         return;
       }
-      // Chords with Option held are common; modifiers alone never dismiss.
+      // Chords with modifiers held are common; modifiers alone never dismiss.
       if (PASSIVE_KEYS.has(event.key)) return;
       held = false;
       clearHold();
+      opening = null;
+      matcher?.resetProgress();
       // Typing: get out of the way without any motion over the composer.
       if (isOpen()) vanish();
     };
     const onKeyUp = (event: KeyboardEvent) => {
+      if (matcher) matcher.onKeyUp(event, performance.now());
+      if (opening && matchesStepRelease(event, opening.step)) {
+        const open = ringRef.current;
+        const sameRing =
+          isOpen() && open?.source === "double-press" && open.key === opening.key;
+        opening = null;
+        if (sameRing && open) {
+          const dist = Math.hypot(
+            pointer.current.x - open.x,
+            pointer.current.y - open.y,
+          );
+          if (dist > RING_DEAD_ZONE_PX) commit();
+        }
+        return;
+      }
       if (event.key !== "Alt") return;
       held = false;
       clearHold();
       if (isOpen() && ringRef.current?.source === "hold") commit();
     };
+    const onPointerDown = () => {
+      matcher?.onPointerDown();
+    };
     const onBlur = () => {
       held = false;
       clearHold();
+      opening = null;
+      matcher?.onBlur();
       if (engineRef.current) vanish();
     };
     window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("keyup", onKeyUp, true);
+    if (matcher) window.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("blur", onBlur);
     return () => {
       clearHold();
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("keyup", onKeyUp, true);
+      if (matcher) window.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("blur", onBlur);
     };
-  }, [canOpen, closeRing, commit, openAt, pointer, vanish]);
+  }, [canOpen, closeRing, commit, doublePress, openAt, pointer, vanish]);
 
   const type = ringType(ring?.actions.length ?? 5);
   return (
@@ -794,7 +876,7 @@ export function PointerPie({
       className="qa-hold"
       data-bb-plugin-root=""
       data-bb-plugin="quick-actions"
-      data-trigger="hold-option"
+      data-trigger={trigger}
       data-open={ring ? "true" : "false"}
     >
       <div ref={dimRef} className="qa-dim" data-state={dim} aria-hidden="true" />

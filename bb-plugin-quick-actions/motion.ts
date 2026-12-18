@@ -13,7 +13,7 @@ export type Corner = (typeof CORNERS)[number];
 export const MOTIONS = ["ring", "arc"] as const;
 export type QuickActionMotion = (typeof MOTIONS)[number];
 
-export const TRIGGERS = ["hold-option", "corner"] as const;
+export const TRIGGERS = ["hold-option", "double-press", "corner"] as const;
 export type QuickActionTrigger = (typeof TRIGGERS)[number];
 
 export function sanitizeCorner(value: unknown): Corner {
