@@ -714,6 +714,13 @@ export class ChordMatcher {
     this.resetProgress();
   }
 
+  /** Whether `event` is a key repeat of the already-matched in-progress step. */
+  isRepeatingStep(event: ChordKeyEvent): boolean {
+    if (!event.repeat || !this.activeStep?.matched) return false;
+    const step = this.steps[this.activeStep.index];
+    return step !== undefined && matchesStepRelease(event, step);
+  }
+
   resetProgress(): void {
     this.completedSteps = 0;
     this.lastStepCompletedAt = null;

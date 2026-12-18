@@ -1581,6 +1581,156 @@ describe("Quick Actions overlay", () => {
         expect(ring()).not.toBeNull();
         second.slot.lifecycle.unmount();
       });
+
+      it("closes on repeating non-modifier multi-step chords while open without leaking keystrokes", async () => {
+        const { slot, runs } = await renderQuickActions({
+          settings: {
+            ...doublePress,
+            chord: "Meta+K Meta+K",
+          },
+        });
+        fireEvent.pointerMove(window, at);
+        // Open with Meta+K Meta+K and release in the hub so the ring stays open.
+        await act(async () => {
+          fireEvent.keyDown(window, { key: "Meta", code: "MetaLeft", metaKey: true });
+          fireEvent.keyDown(window, { key: "k", code: "KeyK", metaKey: true });
+          fireEvent.keyUp(window, { key: "k", code: "KeyK", metaKey: true });
+          fireEvent.keyDown(window, { key: "k", code: "KeyK", metaKey: true });
+          fireEvent.keyUp(window, { key: "k", code: "KeyK", metaKey: true });
+          fireEvent.keyUp(window, { key: "Meta", code: "MetaLeft", metaKey: false });
+        });
+        expect(ring()).not.toBeNull();
+
+        const leaked = vi.fn();
+        // Step 1 while open keeps the ring open and blocks the keystroke from leaking.
+        await act(async () => {
+          fireEvent.keyDown(timeline, { key: "Meta", code: "MetaLeft", metaKey: true });
+        });
+        document.addEventListener("keydown", leaked);
+        let step1Event!: KeyboardEvent;
+        await act(async () => {
+          step1Event = new KeyboardEvent("keydown", {
+            key: "k",
+            code: "KeyK",
+            metaKey: true,
+            bubbles: true,
+            cancelable: true,
+          });
+          timeline.dispatchEvent(step1Event);
+        });
+        expect(step1Event.defaultPrevented).toBe(true);
+        expect(ring()).not.toBeNull();
+        expect(document.querySelector(".qa-dim")).toHaveAttribute("data-state", "on");
+
+        // Key repeats on step 1 also keep the ring open.
+        await act(async () => {
+          const repeatEvent = new KeyboardEvent("keydown", {
+            key: "k",
+            code: "KeyK",
+            metaKey: true,
+            repeat: true,
+            bubbles: true,
+            cancelable: true,
+          });
+          timeline.dispatchEvent(repeatEvent);
+          expect(repeatEvent.defaultPrevented).toBe(true);
+        });
+        expect(ring()).not.toBeNull();
+
+        // Step 2 closes cleanly without running any action or leaking to document.
+        await act(async () => {
+          fireEvent.keyUp(timeline, { key: "k", code: "KeyK", metaKey: true });
+        });
+        let step2Event!: KeyboardEvent;
+        await act(async () => {
+          step2Event = new KeyboardEvent("keydown", {
+            key: "k",
+            code: "KeyK",
+            metaKey: true,
+            bubbles: true,
+            cancelable: true,
+          });
+          timeline.dispatchEvent(step2Event);
+        });
+        expect(step2Event.defaultPrevented).toBe(true);
+        expect(leaked).not.toHaveBeenCalled();
+        document.removeEventListener("keydown", leaked);
+        await act(async () => {
+          fireEvent.keyUp(timeline, { key: "k", code: "KeyK", metaKey: true });
+          fireEvent.keyUp(timeline, { key: "Meta", code: "MetaLeft", metaKey: false });
+        });
+        await advance(400);
+        expect(ring()).toBeNull();
+        for (const run of runs.values()) expect(run).not.toHaveBeenCalled();
+        slot.lifecycle.unmount();
+      });
+
+      it("keeps the ring open across key repeats while holding a non-modifier opening key", async () => {
+        const { slot, runs } = await renderQuickActions({
+          settings: {
+            ...doublePress,
+            chord: "AltLeft Space",
+          },
+        });
+        fireEvent.pointerMove(window, at);
+        await tapKey({ key: "Alt", code: "AltLeft", altKey: true });
+        await act(async () => {
+          fireEvent.keyDown(window, { key: " ", code: "Space" });
+        });
+        expect(ring()).not.toBeNull();
+        // Holding Space past key-repeat delay while aiming must not vanish the ring.
+        await act(async () => {
+          const repeatEvent = new KeyboardEvent("keydown", {
+            key: " ",
+            code: "Space",
+            repeat: true,
+            bubbles: true,
+            cancelable: true,
+          });
+          timeline.dispatchEvent(repeatEvent);
+          expect(repeatEvent.defaultPrevented).toBe(true);
+        });
+        expect(ring()).not.toBeNull();
+        await pointAt({ clientX: 400, clientY: 240 });
+        await act(async () => {
+          fireEvent.keyUp(window, { key: " ", code: "Space" });
+        });
+        expect(runs.get("bb--core/archive")).toHaveBeenCalledOnce();
+        slot.lifecycle.unmount();
+      });
+
+      it("closes on repeating the trigger while aiming at an action or when opened by right-click", async () => {
+        const { slot, runs } = await renderQuickActions({
+          settings: { ...doublePress, rightClick: true },
+        });
+        // Opened by double-press, pointer aimed at Archive, then closed by double-press.
+        await doublePressLeftOption(at);
+        expect(ring()).not.toBeNull();
+        await pointAt({ clientX: 400, clientY: 240 });
+        expect(item("Archive")).toHaveAttribute("data-selected", "true");
+        await doublePressLeftOption({ clientX: 400, clientY: 240 });
+        await advance(400);
+        expect(ring()).toBeNull();
+        for (const run of runs.values()) expect(run).not.toHaveBeenCalled();
+
+        // Opened by right-click, then closed by the configured double-press trigger.
+        await act(async () => {
+          fireEvent.pointerDown(timeline, { ...at, button: 2 });
+          fireEvent.contextMenu(timeline, { ...at, button: 2 });
+          fireEvent.pointerUp(timeline, { ...at, button: 2 });
+        });
+        expect(ring()).not.toBeNull();
+        // A single Option tap leaves the right-click ring open.
+        await tapKey({ key: "Alt", code: "AltLeft", altKey: true });
+        await advance(400);
+        expect(ring()).not.toBeNull();
+        // Double-pressing Left Option closes it without running anything.
+        await doublePressLeftOption(at);
+        await advance(400);
+        expect(ring()).toBeNull();
+        for (const run of runs.values()) expect(run).not.toHaveBeenCalled();
+        slot.lifecycle.unmount();
+      });
     });
 
     it("runs the selection when the disc is clicked", async () => {

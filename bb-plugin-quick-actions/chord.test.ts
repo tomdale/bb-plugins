@@ -263,4 +263,21 @@ describe("ChordMatcher", () => {
     matcher.onBlur();
     expect(matcher.onKeyDown(altLeft, 120)).toEqual({ kind: "pending" });
   });
+
+  it("identifies key repeats of an already-matched active step", () => {
+    const matcher = new ChordMatcher(parseChord("Meta+K Meta+K")!, 350);
+    const metaDown = keyEvent("MetaLeft", "Meta", { metaKey: true });
+    const kDown = keyEvent("KeyK", "k", { metaKey: true });
+    const kRepeat = keyEvent("KeyK", "k", { metaKey: true, repeat: true });
+    const aRepeat = keyEvent("KeyA", "a", { metaKey: true, repeat: true });
+
+    matcher.onKeyDown(metaDown, 0);
+    expect(matcher.isRepeatingStep(kRepeat)).toBe(false);
+    expect(matcher.onKeyDown(kDown, 20)).toEqual({ kind: "pending" });
+    expect(matcher.isRepeatingStep(kRepeat)).toBe(true);
+    expect(matcher.isRepeatingStep(kDown)).toBe(false);
+    expect(matcher.isRepeatingStep(aRepeat)).toBe(false);
+    matcher.onKeyUp(keyEvent("KeyK", "k", { metaKey: true }), 80);
+    expect(matcher.isRepeatingStep(kRepeat)).toBe(false);
+  });
 });

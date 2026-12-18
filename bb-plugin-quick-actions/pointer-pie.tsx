@@ -54,7 +54,7 @@ const PANE_SWITCH_LIMIT_MS = 1500;
 /** A context menu this far from its press came from somewhere else, such as the keyboard. */
 const CONTEXT_PRESS_SLOP_PX = 4;
 /** Keys that leave the open ring alone: modifiers pressed alongside Option. */
-const PASSIVE_KEYS = new Set(["Shift", "Meta", "Control", "CapsLock", "Alt"]);
+const PASSIVE_KEYS = new Set(["Shift", "Meta", "Control", "CapsLock", "Alt", "AltGraph"]);
 
 /**
  * Tracks the pointer so the ring opens where the hand already is. Presses
@@ -372,6 +372,8 @@ export function PointerPie({
   threadKeyRef.current = threadKey;
   const holdOptionRef = useRef(holdOption);
   holdOptionRef.current = holdOption;
+  const rightClickRef = useRef(rightClick);
+  rightClickRef.current = rightClick;
   /** The right-click press that has not yet produced a menu event. */
   const contextPressRef = useRef<ContextPress | null>(null);
   /** The button of a right-click still held down, whose release can run the ring. */
@@ -599,9 +601,9 @@ export function PointerPie({
       if (dist > RING_DEAD_ZONE_PX) commit();
     };
     const press = (event: PointerEvent) => {
-      // A right-click opens the ring and a second one in the hub closes it.
+      // A right-click opens the ring and a right-click in the hub closes it.
       if (
-        ring.source === "context" &&
+        (ring.source === "context" || rightClickRef.current) &&
         isContextPress(event) &&
         Math.hypot(event.clientX - ring.x, event.clientY - ring.y) <= RING_DEAD_ZONE_PX
       ) {
@@ -785,23 +787,46 @@ export function PointerPie({
         return;
       }
 
-      if (matcher && !(isOpen() && ringRef.current?.source === "context")) {
+      if (
+        event.repeat &&
+        isOpen() &&
+        ((opening && matchesStepRelease(event, opening.step)) ||
+          matcher?.isRepeatingStep(event))
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+
+      if (matcher) {
         const match = matcher.onKeyDown(event, performance.now());
         if (match.kind === "trigger") {
-          if (isOpen() && ringRef.current?.source === "double-press") {
+          if (isOpen()) {
             event.preventDefault();
+            event.stopPropagation();
+            held = false;
+            clearHold();
             opening = null;
             closeRing("cancel");
             return;
           }
-          if (!isOpen() && !isOverlayBlocked()) {
+          if (!isOverlayBlocked()) {
             const { x, y } = pointer.current;
             if (isOverThreadPane(x, y)) {
               event.preventDefault();
+              event.stopPropagation();
               if (openAt(x, y, "double-press")) {
                 opening = { key: keyRef.current, step: match.step };
               }
             }
+          }
+          return;
+        }
+        if (match.kind === "pending" && isOpen()) {
+          // Keep the ring open while the user completes a multi-step closing chord.
+          if (!PASSIVE_KEYS.has(event.key)) {
+            event.preventDefault();
+            event.stopPropagation();
           }
           return;
         }
