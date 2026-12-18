@@ -745,9 +745,9 @@ export function PointerPie({
       holdTimer = null;
     };
     const isOpen = () => engineRef.current !== null && !engineRef.current.closing;
-    const hasOpenDialog = () =>
+    const isOverlayBlocked = () =>
       document.querySelector(
-        '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]',
+        '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], [data-qa-recording="true"]',
       ) !== null;
     const onKeyDown = (event: KeyboardEvent) => {
       if (
@@ -761,8 +761,8 @@ export function PointerPie({
       ) {
         event.preventDefault();
         if (held || event.repeat) return;
-        // A dialog owns the keyboard while it is open.
-        if (hasOpenDialog()) return;
+        // A dialog or chord recorder owns the keyboard while active.
+        if (isOverlayBlocked()) return;
         held = true;
         clearHold();
         holdTimer = setTimeout(() => {
@@ -794,7 +794,7 @@ export function PointerPie({
             closeRing("cancel");
             return;
           }
-          if (!isOpen() && !hasOpenDialog()) {
+          if (!isOpen() && !isOverlayBlocked()) {
             const { x, y } = pointer.current;
             if (isOverThreadPane(x, y)) {
               event.preventDefault();

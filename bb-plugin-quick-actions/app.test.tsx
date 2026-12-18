@@ -9,6 +9,7 @@ import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import type { PluginThreadActionEntry } from "@get-bb/plugin-sdk/app";
 import { DEFAULT_RING_ACTIONS, type RingAction } from "./ring-actions";
+import { sanitizeTriggerConfig } from "./trigger-config";
 
 vi.mock("sonner", () => ({
   toast: Object.assign(vi.fn(), { success: vi.fn(), error: vi.fn() }),
@@ -197,20 +198,26 @@ async function renderQuickActions({
         },
       }
     : app.appOverlays[0]!;
+  const triggerConfig = sanitizeTriggerConfig(settings);
   const slot = renderSlot(
     registration,
     {},
     {
       context: { projectId: PROJECT_ID, threadId: THREAD_ID },
-      settings,
       sdk: { threads: { get: async () => thread } },
       threadActions: () => entries,
       threadActionRegistrations: registrations,
-      rpc: { ringActions: async () => ({ actions: stored.ring }) },
+      rpc: {
+        ringActions: async () => ({ actions: stored.ring }),
+        triggerConfig: async () => ({ config: triggerConfig }),
+      },
     },
   );
   await waitFor(() =>
-    expect(slot.inspection.rpcCalls.some((call) => call.method === "ringActions")).toBe(true),
+    expect(
+      slot.inspection.rpcCalls.some((call) => call.method === "ringActions") &&
+        slot.inspection.rpcCalls.some((call) => call.method === "triggerConfig"),
+    ).toBe(true),
   );
   await act(async () => undefined);
   if (sanitizeTriggerForTest(settings.trigger) !== "corner") {
@@ -259,9 +266,14 @@ describe("Quick Actions overlay", () => {
       { threadId: THREAD_ID },
       {
         context: { projectId: PROJECT_ID, threadId: THREAD_ID },
-        settings: { trigger: "corner" },
         sdk: { threads: { get: async () => thread } },
         threadActions: () => [],
+        rpc: {
+          ringActions: async () => ({ actions: null }),
+          triggerConfig: async () => ({
+            config: sanitizeTriggerConfig({ trigger: "corner" }),
+          }),
+        },
       },
     );
     const trigger = await slot.findByRole("button", {
@@ -310,7 +322,6 @@ describe("Quick Actions overlay", () => {
       { threadId: THREAD_ID },
       {
         context: { projectId: PROJECT_ID, threadId: THREAD_ID },
-        settings: { trigger: "corner", corner: "bottom-left", motion: "ring" },
         sdk: {
           threads: {
             get: async ({ threadId }: { threadId: string }) =>
@@ -318,6 +329,16 @@ describe("Quick Actions overlay", () => {
           },
         },
         threadActions: () => entries,
+        rpc: {
+          ringActions: async () => ({ actions: null }),
+          triggerConfig: async () => ({
+            config: sanitizeTriggerConfig({
+              trigger: "corner",
+              corner: "bottom-left",
+              motion: "ring",
+            }),
+          }),
+        },
       },
     );
     const trigger = await slot.findByRole("button", {
@@ -383,7 +404,6 @@ describe("Quick Actions overlay", () => {
       { threadId: THREAD_ID },
       {
         context: { projectId: PROJECT_ID, threadId: THREAD_ID },
-        settings: { trigger: "corner" },
         sdk: {
           threads: {
             get: async ({ threadId }: { threadId: string }) =>
@@ -397,6 +417,12 @@ describe("Quick Actions overlay", () => {
             target.id === THREAD_ID ? firstRun : secondRun,
           ),
         ],
+        rpc: {
+          ringActions: async () => ({ actions: null }),
+          triggerConfig: async () => ({
+            config: sanitizeTriggerConfig({ trigger: "corner" }),
+          }),
+        },
       },
     );
     const trigger = await slot.findByRole("button", {
@@ -1418,7 +1444,7 @@ describe("Quick Actions overlay", () => {
 
       it("does not open on a single Option hold or Right Option when configured for Left Option", async () => {
         const { slot } = await renderQuickActions({
-          settings: { ...doublePress, doublePressKey: "left-option" },
+          settings: { ...doublePress, chord: "AltLeft AltLeft" },
         });
         // Holding Left Option once does not trigger hold-option.
         fireEvent.pointerMove(window, at);
@@ -1440,9 +1466,9 @@ describe("Quick Actions overlay", () => {
         slot.lifecycle.unmount();
       });
 
-      it("respects doublePressDelayMs", async () => {
+      it("respects chordDelayMs", async () => {
         const { slot } = await renderQuickActions({
-          settings: { ...doublePress, doublePressDelayMs: 120 },
+          settings: { ...doublePress, chordDelayMs: 120 },
         });
         fireEvent.pointerMove(window, at);
         await tapKey({ key: "Alt", code: "AltLeft", altKey: true });
@@ -1523,8 +1549,7 @@ describe("Quick Actions overlay", () => {
         const first = await renderQuickActions({
           settings: {
             ...doublePress,
-            doublePressKey: "custom",
-            doublePressChord: "AltLeft Space",
+            chord: "AltLeft Space",
           },
         });
         fireEvent.pointerMove(window, at);
@@ -1543,8 +1568,7 @@ describe("Quick Actions overlay", () => {
         const second = await renderQuickActions({
           settings: {
             ...doublePress,
-            doublePressKey: "custom",
-            doublePressChord: "Meta+K Meta+K",
+            chord: "Meta+K Meta+K",
           },
         });
         fireEvent.pointerMove(window, at);

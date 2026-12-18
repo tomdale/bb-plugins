@@ -14,7 +14,7 @@ such as Workstreams' Snooze. An action with choices grows a band of them, as
 Snooze does with its presets. An action a thread lacks keeps its slot,
 unavailable, so the others keep their directions.
 
-Settings select the ring's actions and the trigger, turn right-click on or
-off, and set the corner trigger's corner and motion, with
-an optional debug view of its circular core and radial hit corridors. Changes
-apply to open windows without reloading the plugin.
+Settings select the trigger (with a live chord recorder and presets for
+double-presses and multi-step chords), turn right-click on or off, set the
+corner trigger's corner, motion, and debug hit-region overlay, and choose the
+ring's actions. Changes apply to open windows without reloading the plugin.

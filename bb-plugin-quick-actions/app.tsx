@@ -16,7 +16,6 @@ import {
   experimental_useThreadActions,
   useBbContext,
   useSdk,
-  useSettings,
 } from "@get-bb/plugin-sdk/app";
 import type {
   PluginThreadActionTarget,
@@ -33,20 +32,14 @@ import {
 } from "@/components/ui/tooltip";
 import { PointerPie, type DoublePressConfig, type PieOption } from "./pointer-pie";
 import { ActionsSettings } from "./actions-settings";
-import {
-  resolveDoublePressChord,
-  sanitizeDoublePressDelayMs,
-  sanitizeDoublePressKey,
-} from "./chord";
+import { TriggerSettings } from "./trigger-settings";
+import { DEFAULT_DOUBLE_PRESS_CHORD, parseChord } from "./chord";
 import { useRingActions } from "./use-ring-actions";
+import { useTriggerConfig } from "./use-trigger-config";
 import {
   actionCssVariables,
   actionTarget,
   hoverCorridorPoints,
-  sanitizeCorner,
-  sanitizeMotion,
-  sanitizeRightClick,
-  sanitizeTrigger,
   type Corner,
 } from "./motion";
 
@@ -78,6 +71,7 @@ function useMenuPosition(
     x: 16,
     y: corner.startsWith("top") ? 112 : window.innerHeight - 60,
   });
+  const measuredRef = useRef(false);
 
   useLayoutEffect(() => {
     if (!enabled) return;
@@ -112,8 +106,20 @@ function useMenuPosition(
             subtree: true,
           });
         }
+        if (!measuredRef.current) {
+          const fallback = {
+            x: corner.endsWith("right") ? window.innerWidth - 60 : 16,
+            y: corner.startsWith("top") ? 112 : window.innerHeight - 60,
+          };
+          setPosition((current) =>
+            current.x === fallback.x && current.y === fallback.y
+              ? current
+              : fallback,
+          );
+        }
         return;
       }
+      measuredRef.current = true;
       discoveryMutations?.disconnect();
       const nextThreadWindow =
         nextFooter.closest<HTMLElement>("[data-thread-window]");
@@ -244,32 +250,28 @@ const QuickActionsMenu = memo(function QuickActionsMenu({
   targetThreadId: string;
   threadReady: boolean;
 }) {
-  const settings = useSettings();
-  const corner = sanitizeCorner(settings.values?.corner);
-  const motion = sanitizeMotion(settings.values?.motion);
-  const trigger = sanitizeTrigger(settings.values?.trigger);
+  const triggerConfig = useTriggerConfig();
+  const {
+    trigger,
+    chord,
+    chordDelayMs,
+    rightClick,
+    corner,
+    motion,
+    debugRegions,
+  } = triggerConfig.config;
   const holdOption = trigger === "hold-option";
   const cornerTrigger = trigger === "corner";
-  const doublePressKey = sanitizeDoublePressKey(settings.values?.doublePressKey);
-  const doublePressChordSetting = settings.values?.doublePressChord;
-  const doublePressDelayMs = sanitizeDoublePressDelayMs(
-    settings.values?.doublePressDelayMs,
-  );
   const doublePress = useMemo<DoublePressConfig | null>(
     () =>
       trigger === "double-press"
         ? {
-            steps: resolveDoublePressChord(
-              doublePressKey,
-              doublePressChordSetting,
-            ),
-            delayMs: doublePressDelayMs,
+            steps: parseChord(chord) ?? parseChord(DEFAULT_DOUBLE_PRESS_CHORD)!,
+            delayMs: chordDelayMs,
           }
         : null,
-    [trigger, doublePressKey, doublePressChordSetting, doublePressDelayMs],
+    [trigger, chord, chordDelayMs],
   );
-  const rightClick = sanitizeRightClick(settings.values?.rightClick);
-  const debugRegions = settings.values?.debugRegions === true;
   const position = useMenuPosition(corner, targetThreadId, cornerTrigger);
   const restoringFocusRef = useRef(false);
   const [pinned, setPinned] = useState(false);
@@ -297,10 +299,10 @@ const QuickActionsMenu = memo(function QuickActionsMenu({
 
 
   const open = useCallback(() => {
-    if (!threadReady || settings.isLoading) return;
+    if (!threadReady || !triggerConfig.loaded) return;
     cancelScheduledClose();
     setRequestedOpen(true);
-  }, [cancelScheduledClose, settings.isLoading, threadReady]);
+  }, [cancelScheduledClose, threadReady, triggerConfig.loaded]);
   const close = useCallback(() => {
     if (pinned) return;
     cancelScheduledClose();
@@ -345,7 +347,7 @@ const QuickActionsMenu = memo(function QuickActionsMenu({
   });
 
   const canOpen =
-    threadReady && !settings.isLoading && actions.some((action) => !action.disabled);
+    threadReady && triggerConfig.loaded && actions.some((action) => !action.disabled);
   const actionsRef = useRef(actions);
   actionsRef.current = actions;
   const runHoldAction = useCallback((id: string, optionId?: string) => {
@@ -424,7 +426,7 @@ const QuickActionsMenu = memo(function QuickActionsMenu({
         style={position}
         role="group"
         aria-label="Quick actions"
-        aria-busy={!threadReady || settings.isLoading || pending !== null}
+        aria-busy={!threadReady || !triggerConfig.loaded || pending !== null}
         onPointerEnter={() => {
           if (canOpen) open();
         }}
@@ -621,6 +623,11 @@ export default definePluginApp((app) => {
   app.slots.experimental_appOverlay({
     id: "quick-actions",
     component: QuickActionsOverlay,
+  });
+  app.slots.settingsSection({
+    id: "trigger",
+    title: "Trigger",
+    component: TriggerSettings,
   });
   app.slots.settingsSection({
     id: "actions",

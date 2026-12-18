@@ -24,21 +24,19 @@ Workstreams' Snooze.
   such as ⌥e pass through untouched, and any other keypress removes the ring
   at once so typing is never interrupted; Shift, Command, and Control do not.
   The ring sizes itself to fit its labels, for up to ten actions.
-- **Double-press at the pointer:** opens the same ring on the second press of
-  the configured key (Left Option by default, or Right/Either Option, Command,
-  Shift, or Control) or on the final press of a custom chord, when each step
-  completes within the configured delay (350ms by default). Releasing the final
-  key outside the hub runs the selection; releasing in the hub leaves the ring
-  open so a click on the disc or band runs it, and double-pressing again closes
-  it. Other keys and clicks break an in-progress tap, so shortcuts like ⌥← and
-  Option-clicks pass through untouched. With **Double-press key** set to
-  **Custom chord**, **Custom chord** accepts up to four space-separated presses
-  joined with `+` within each press, such as `AltLeft Space`, `Meta+K Meta+K`,
-  or `AltLeft+ShiftLeft AltLeft+ShiftLeft`.
+- **Double-press or chord at the pointer:** opens the same ring on the second
+  press of the configured key (Left Option twice by default) or on the final
+  press of any recorded chord, when each step completes within the allowed
+  delay (350ms by default). Releasing the final key outside the hub runs the
+  selection; releasing in the hub leaves the ring open so a click on the disc
+  or band runs it, and repeating the chord closes it. Other keys and clicks
+  break an in-progress tap, so shortcuts like ⌥← and Option-clicks pass through
+  untouched. In **Settings → Plugins → Quick Actions → Trigger**, click
+  **Record** to capture any double-press or multi-step chord (up to four
+  presses), or pick a common modifier double-press from **Presets**.
 - **Corner button:** the floating trigger anchored to the composer's corner.
 
-Choose between them with **Settings → Plugins → Quick Actions → Menu trigger**
-or `bb plugin config quick-actions set trigger double-press`.
+Choose between them under **Settings → Plugins → Quick Actions → Trigger**.
 
 Near a window edge the pie stays centred on the cursor and the window clips
 the slices, and the band of choices, that fall outside it.
@@ -58,45 +56,30 @@ file links and the terminal), and everything outside thread panes. A
 context-menu key press keeps it too. Right-clicking a split pane that isn't
 focused focuses it first, and the ring opens for that pane's thread.
 
-Turn it off with **Settings → Plugins → Quick Actions → Right-click opens the
-menu** or `bb plugin config quick-actions set rightClick false`.
+Turn it off under **Settings → Plugins → Quick Actions → Trigger** with
+**Right-click opens the menu**.
 
 ## Settings
 
-Open **Settings → Plugins → Quick Actions** to choose the trigger, the menu
-corner and motion, and the ring's actions (see Actions).
+Open **Settings → Plugins → Quick Actions**. The **Trigger** section shows the
+controls for the active trigger, and every open BB window updates when you save:
 
-- **Menu trigger:** Hold Option at the pointer (default), Double-press at the
-  pointer, or Corner button.
-- **Double-press key:** Left Option (default), Right Option, Either Option,
-  Left/Right/Either Command, Shift, or Control, or Custom chord. Applies to the
-  double-press trigger only.
-- **Custom chord:** Space-separated presses when Double-press key is Custom
-  chord (default `AltLeft AltLeft`), such as `AltLeft Space` or `Meta+K Meta+K`.
-- **Double-press delay (ms):** Maximum time allowed between presses, from 100
-  to 1500ms (default 350). Applies to the double-press trigger only.
+- **Menu trigger:** Hold Option at the pointer (default), Double-press or
+  chord, or Corner button.
+- **Chord** *(Double-press or chord only)*: click **Record** to capture a
+  double-press or multi-step chord up to four presses (pause or click **Save**
+  to apply; Escape cancels), or choose a preset from **Presets** (default
+  **Left Option ×2**).
+- **Allowed delay** *(Double-press or chord only)*: maximum time allowed
+  between presses, from 100 to 1500ms (default 350ms).
+- **Menu corner** *(Corner button only)*: Bottom left (default), Bottom right,
+  Top left, or Top right.
+- **Menu motion** *(Corner button only)*: Ring bloom (default) or Arc spring;
+  the pointer ring uses the pie spring.
+- **Debug hover regions** *(Corner button only)*: Off by default. Draws the
+  circular core and radial hit corridors of the corner trigger without changing
+  pointer behavior.
 - **Right-click opens the menu:** On by default, with any trigger.
-- **Menu corner:** Bottom left (default), Bottom right, Top left, or Top right.
-  Applies to the corner trigger only.
-- **Menu motion:** Ring bloom (default) or Arc spring. Applies to the corner
-  trigger only; the pointer ring uses the pie spring.
-- **Debug hover regions:** Off by default. Draws the circular core and radial
-  hit corridors of the corner trigger without changing pointer behavior.
-
-Inspect or change these values from a terminal:
-
-```sh
-bb plugin config quick-actions --json
-bb plugin config quick-actions set trigger double-press
-bb plugin config quick-actions set doublePressKey left-option
-bb plugin config quick-actions set doublePressDelayMs 300
-bb plugin config quick-actions set corner bottom-right
-bb plugin config quick-actions set motion arc
-bb plugin config quick-actions set debugRegions true
-```
-
-Unset a value to restore its default, for example
-`bb plugin config quick-actions unset motion`.
 
 ## Actions
 

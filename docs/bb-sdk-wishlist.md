@@ -1449,3 +1449,26 @@ ProviderModelPickerValue, outputSchema?, maxTokens, signal })` returning text
 - **Possible API:** add `defaultCollapsed?: boolean` (default `false`) to
   `ExperimentalInfoSectionProps`, used only when the user has not yet stored
   an explicit open/folded state for that section
+
+## Conditional visibility and key-capture fields in `bb.settings.define`
+
+- **Status:** not filed
+- **Tested on:** BB 0.52 / host SDK 0.6.329; Quick Actions pins SDK 0.6.133
+- **Use case:** Quick Actions lets the user pick a trigger mode (`hold-option`,
+  `double-press`, or `corner`), and each mode has its own sub-settings (a
+  recorded key/chord plus delay for `double-press`; corner, motion, and debug
+  regions for `corner`)
+- **Limit:** `bb.settings.define` renders every declared field unconditionally
+  in one flat Configuration card (`PluginSettingDescriptor` has no `visibleIf`
+  condition and no shortcut/key-recorder control type), so fields for inactive
+  trigger modes crowd the card and a preset dropdown beside a custom string
+  field duplicates the same setting
+- **Workaround:** Quick Actions stores trigger settings in `bb.storage.kv`
+  behind `triggerConfig` and `setTriggerConfig` RPCs, and a custom `Trigger`
+  `settingsSection` (`bb-plugin-quick-actions/trigger-settings.tsx`) renders
+  conditional rows and a live chord recorder; `bb plugin config quick-actions`
+  cannot read or set them
+- **Possible API:** an optional `visibleWhen?: Record<string, PluginSettingValue | PluginSettingValue[]>`
+  predicate on `PluginSettingDescriptor` (and/or a `shortcut` field type) so
+  mode-specific fields hide automatically while staying reachable through
+  `bb plugin config`

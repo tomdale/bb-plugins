@@ -1,13 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
+  CHORD_PRESETS,
   ChordMatcher,
   DEFAULT_DOUBLE_PRESS_DELAY_MS,
   DEFAULT_DOUBLE_PRESS_KEY,
+  formatChordSteps,
+  keyMatcherFromEvent,
   matchesStepRelease,
   parseChord,
   resolveDoublePressChord,
+  sanitizeChordString,
   sanitizeDoublePressDelayMs,
   sanitizeDoublePressKey,
+  serializeChord,
   type ChordKeyEvent,
 } from "./chord";
 
@@ -101,6 +106,28 @@ describe("double-press setting sanitization", () => {
       { modifiers: [{ kind: "alt", side: "left" }], key: null },
       { modifiers: [{ kind: "alt", side: "left" }], key: null },
     ]);
+
+    expect(sanitizeChordString("left-option Space")).toBe("AltLeft Space");
+    expect(sanitizeChordString("invalid +")).toBe("AltLeft AltLeft");
+
+    for (const preset of CHORD_PRESETS) {
+      const parsed = parseChord(preset.chord);
+      expect(parsed).not.toBeNull();
+      expect(serializeChord(parsed!)).toBe(preset.chord);
+    }
+    expect(formatChordSteps(parseChord("AltLeft AltLeft")!)).toEqual([
+      "Left Option",
+      "Left Option",
+    ]);
+    expect(formatChordSteps(parseChord("Meta+K Space")!)).toEqual([
+      "Command + K",
+      "Space",
+    ]);
+    expect(keyMatcherFromEvent(keyEvent("Space", " "))).toEqual({
+      code: "Space",
+      key: " ",
+    });
+    expect(keyMatcherFromEvent(keyEvent("AltLeft", "Alt"))).toBeNull();
   });
 });
 

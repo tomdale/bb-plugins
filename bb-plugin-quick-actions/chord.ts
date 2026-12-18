@@ -68,6 +68,24 @@ export const DEFAULT_DOUBLE_PRESS_DELAY_MS = 350;
 export const MIN_DOUBLE_PRESS_DELAY_MS = 100;
 export const MAX_DOUBLE_PRESS_DELAY_MS = 1500;
 
+export type ChordPreset = {
+  id: string;
+  label: string;
+  chord: string;
+};
+
+export const CHORD_PRESETS: readonly ChordPreset[] = [
+  { id: "left-option", label: "Left Option ×2", chord: "AltLeft AltLeft" },
+  { id: "right-option", label: "Right Option ×2", chord: "AltRight AltRight" },
+  { id: "option", label: "Either Option ×2", chord: "Alt Alt" },
+  { id: "left-command", label: "Left Command ×2", chord: "MetaLeft MetaLeft" },
+  { id: "right-command", label: "Right Command ×2", chord: "MetaRight MetaRight" },
+  { id: "left-shift", label: "Left Shift ×2", chord: "ShiftLeft ShiftLeft" },
+  { id: "right-shift", label: "Right Shift ×2", chord: "ShiftRight ShiftRight" },
+  { id: "left-control", label: "Left Control ×2", chord: "ControlLeft ControlLeft" },
+  { id: "right-control", label: "Right Control ×2", chord: "ControlRight ControlRight" },
+];
+
 /** Max duration of an intermediate bare-modifier tap before it counts as a hold. */
 const MIN_TAP_HOLD_MS = 350;
 const MAX_CHORD_STEPS = 4;
@@ -310,6 +328,91 @@ export function sanitizeDoublePressDelayMs(value: unknown): number {
   );
 }
 
+const MODIFIER_CANONICAL_TOKEN: Record<ModifierKind, Record<ModifierSide, string>> = {
+  alt: { left: "AltLeft", right: "AltRight", either: "Alt" },
+  meta: { left: "MetaLeft", right: "MetaRight", either: "Meta" },
+  shift: { left: "ShiftLeft", right: "ShiftRight", either: "Shift" },
+  control: { left: "ControlLeft", right: "ControlRight", either: "Control" },
+};
+
+const MODIFIER_DISPLAY_LABEL: Record<ModifierKind, Record<ModifierSide, string>> = {
+  alt: { left: "Left Option", right: "Right Option", either: "Option" },
+  meta: { left: "Left Command", right: "Right Command", either: "Command" },
+  shift: { left: "Left Shift", right: "Right Shift", either: "Shift" },
+  control: { left: "Left Control", right: "Right Control", either: "Control" },
+};
+
+const CODE_DISPLAY_LABEL: Record<string, string> = {
+  Space: "Space",
+  Tab: "Tab",
+  Enter: "Enter",
+  Backspace: "Backspace",
+  Delete: "Delete",
+  Escape: "Esc",
+  ArrowUp: "Up",
+  ArrowDown: "Down",
+  ArrowLeft: "Left",
+  ArrowRight: "Right",
+  Backquote: "`",
+  Minus: "-",
+  Equal: "=",
+  BracketLeft: "[",
+  BracketRight: "]",
+  Backslash: "\\",
+  Semicolon: ";",
+  Quote: "'",
+  Comma: ",",
+  Period: ".",
+  Slash: "/",
+};
+
+function keyCanonicalToken(matcher: KeyMatcher): string {
+  const keyMatch = /^Key([A-Z])$/.exec(matcher.code);
+  if (keyMatch) return keyMatch[1]!;
+  const digitMatch = /^Digit([0-9])$/.exec(matcher.code);
+  if (digitMatch) return digitMatch[1]!;
+  return matcher.code;
+}
+
+function keyDisplayLabel(matcher: KeyMatcher): string {
+  if (matcher.code in CODE_DISPLAY_LABEL) return CODE_DISPLAY_LABEL[matcher.code]!;
+  const keyMatch = /^Key([A-Z])$/.exec(matcher.code);
+  if (keyMatch) return keyMatch[1]!;
+  const digitMatch = /^Digit([0-9])$/.exec(matcher.code);
+  if (digitMatch) return digitMatch[1]!;
+  return matcher.code;
+}
+
+export function serializeChordStep(step: ChordStep): string {
+  const parts = step.modifiers.map(
+    (mod) => MODIFIER_CANONICAL_TOKEN[mod.kind][mod.side],
+  );
+  if (step.key) parts.push(keyCanonicalToken(step.key));
+  return parts.join("+");
+}
+
+export function serializeChord(steps: readonly ChordStep[]): string {
+  return steps.map(serializeChordStep).join(" ");
+}
+
+export function formatChordStep(step: ChordStep): string {
+  const parts = step.modifiers.map(
+    (mod) => MODIFIER_DISPLAY_LABEL[mod.kind][mod.side],
+  );
+  if (step.key) parts.push(keyDisplayLabel(step.key));
+  return parts.join(" + ");
+}
+
+export function formatChordSteps(steps: readonly ChordStep[]): string[] {
+  return steps.map(formatChordStep);
+}
+
+export function sanitizeChordString(value: unknown): string {
+  if (typeof value !== "string") return DEFAULT_DOUBLE_PRESS_CHORD;
+  const parsed = parseChord(value);
+  return parsed ? serializeChord(parsed) : DEFAULT_DOUBLE_PRESS_CHORD;
+}
+
 /** Compiles the active double-press setting into its chord steps. */
 export function resolveDoublePressChord(
   key: DoublePressKey,
@@ -354,7 +457,7 @@ const MODIFIER_KEY_MAP: Record<string, ModifierKind> = {
   Control: "control",
 };
 
-function modifierFromEvent(event: ChordKeyEvent): ModifierRequirement | null {
+export function modifierFromEvent(event: ChordKeyEvent): ModifierRequirement | null {
   if (event.code && event.code in MODIFIER_CODE_MAP) {
     return MODIFIER_CODE_MAP[event.code]!;
   }
@@ -363,6 +466,21 @@ function modifierFromEvent(event: ChordKeyEvent): ModifierRequirement | null {
   const side: ModifierSide =
     event.location === 1 ? "left" : event.location === 2 ? "right" : "either";
   return { kind, side };
+}
+
+/** Converts a non-modifier keyboard event into a KeyMatcher, or null if unsupported. */
+export function keyMatcherFromEvent(event: ChordKeyEvent): KeyMatcher | null {
+  if (modifierFromEvent(event) !== null) return null;
+  if (event.code) {
+    const byCode = parseKeyToken(event.code);
+    if (byCode) return byCode;
+  }
+  if (event.key) {
+    if (event.key === " ") return NAMED_KEYS.space!;
+    const byKey = parseKeyToken(event.key);
+    if (byKey) return byKey;
+  }
+  return null;
 }
 
 function eventModifierFlag(event: ChordKeyEvent, kind: ModifierKind): boolean {

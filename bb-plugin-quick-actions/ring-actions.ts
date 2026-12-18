@@ -6,6 +6,10 @@
  */
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import {
+  triggerConfigPatchSchema,
+  triggerConfigSchema,
+} from "./trigger-config";
 
 /** The most actions the ring can space around its disc (ring-pie.ts). */
 export const RING_ACTION_LIMIT = 10;
@@ -47,6 +51,16 @@ export const rpcContract = defineRpcContract({
   setRingActions: {
     input: z.object({ actions: ringActionList.nullable() }).strict(),
     output: z.object({ actions: z.array(ringAction).nullable() }),
+  },
+  /** The effective trigger configuration. */
+  triggerConfig: {
+    input: z.object({}).strict(),
+    output: z.object({ config: triggerConfigSchema }),
+  },
+  /** Merges trigger updates into stored settings, or resets to defaults on null. */
+  setTriggerConfig: {
+    input: z.object({ config: triggerConfigPatchSchema.nullable() }).strict(),
+    output: z.object({ config: triggerConfigSchema }),
   },
 });
 

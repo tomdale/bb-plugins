@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin from "./server";
 import { DEFAULT_RING_ACTIONS, sanitizeRingActions } from "./ring-actions";
+import { DEFAULT_TRIGGER_CONFIG, sanitizeTriggerConfig } from "./trigger-config";
 
 const SNOOZE = { key: "workstreams/snooze", title: "Snooze", icon: "Clock" };
 
@@ -48,22 +49,80 @@ describe("ring actions", () => {
 });
 
 describe("trigger settings", () => {
-  it("defines double-press trigger, key, chord, and delay settings with validation", async () => {
+  it("returns defaults, merges updates, broadcasts changes, and resets on null", async () => {
     const { harness } = await setup();
-    await harness.setSettings({
-      trigger: "double-press",
-      doublePressKey: "left-option",
-      doublePressChord: "AltLeft Space",
-      doublePressDelayMs: 250,
+    expect(await harness.callRpc("triggerConfig", {})).toEqual({
+      config: DEFAULT_TRIGGER_CONFIG,
     });
+
+    expect(
+      await harness.callRpc("setTriggerConfig", {
+        config: {
+          trigger: "double-press",
+          chord: "AltLeft Space",
+          chordDelayMs: 250,
+        },
+      }),
+    ).toEqual({
+      config: {
+        ...DEFAULT_TRIGGER_CONFIG,
+        trigger: "double-press",
+        chord: "AltLeft Space",
+        chordDelayMs: 250,
+      },
+    });
+    expect(harness.realtimeSignals).toContainEqual({
+      channel: "trigger-config",
+      payload: null,
+    });
+
+    // Partial updates keep previously saved fields intact.
+    expect(
+      await harness.callRpc("setTriggerConfig", {
+        config: { rightClick: false },
+      }),
+    ).toEqual({
+      config: {
+        ...DEFAULT_TRIGGER_CONFIG,
+        trigger: "double-press",
+        chord: "AltLeft Space",
+        chordDelayMs: 250,
+        rightClick: false,
+      },
+    });
+
+    expect(await harness.callRpc("setTriggerConfig", { config: null })).toEqual({
+      config: DEFAULT_TRIGGER_CONFIG,
+    });
+  });
+
+  it("rejects invalid chords and out-of-range delays, and sanitizes damaged records field-by-field", async () => {
+    const { harness } = await setup();
     await expect(
-      harness.setSettings({ doublePressChord: "not valid +" }),
+      harness.callRpc("setTriggerConfig", { config: { chord: "not valid +" } }),
     ).rejects.toThrow();
     await expect(
-      harness.setSettings({ doublePressDelayMs: 50 }),
+      harness.callRpc("setTriggerConfig", { config: { chordDelayMs: 50 } }),
     ).rejects.toThrow();
     await expect(
-      harness.setSettings({ doublePressDelayMs: 2000 }),
+      harness.callRpc("setTriggerConfig", { config: { chordDelayMs: 2000 } }),
     ).rejects.toThrow();
+
+    expect(
+      sanitizeTriggerConfig({
+        trigger: "double-press",
+        chord: "bogus +",
+        chordDelayMs: 9999,
+        rightClick: false,
+        corner: "top-right",
+      }),
+    ).toEqual({
+      ...DEFAULT_TRIGGER_CONFIG,
+      trigger: "double-press",
+      chord: "AltLeft AltLeft",
+      chordDelayMs: 1500,
+      rightClick: false,
+      corner: "top-right",
+    });
   });
 });

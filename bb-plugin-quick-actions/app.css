@@ -645,6 +645,125 @@
   color: var(--muted-foreground);
 }
 
+/* Settings → Trigger: only the controls for the active trigger. */
+.qa-trigger-settings {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.qa-trigger-settings[aria-busy="true"] {
+  opacity: 0.6;
+}
+
+.qa-setting-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  padding: 12px 16px;
+}
+
+.qa-setting-row + .qa-setting-row {
+  border-top: 1px solid var(--border);
+}
+
+.qa-setting-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.qa-setting-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--foreground);
+}
+
+.qa-setting-hint {
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.qa-setting-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.qa-setting-select {
+  min-width: 220px;
+}
+
+.qa-chord-control {
+  justify-content: flex-end;
+}
+
+.qa-chord-display {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--input);
+  border-radius: 6px;
+  background: transparent;
+}
+
+.qa-chord-display[data-recording="true"] {
+  border-color: var(--ring);
+  box-shadow: 0 0 0 1px var(--ring);
+}
+
+.qa-chord-placeholder {
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.qa-kbd {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--foreground);
+  white-space: nowrap;
+}
+
+.qa-preset-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  margin-right: 4px;
+}
+
+.qa-delay-control {
+  gap: 6px;
+}
+
+.qa-delay-input {
+  width: 88px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.qa-setting-unit {
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .qa-actions-direction {
     transition: none;
